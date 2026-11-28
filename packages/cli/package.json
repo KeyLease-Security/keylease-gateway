@@ -38,8 +38,8 @@
     "@stellar/stellar-sdk": "^17.4.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.10",
-    "typescript": "^5.9.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^6.0.3",
     "vitest": "^3.0.0"
   }
 }
