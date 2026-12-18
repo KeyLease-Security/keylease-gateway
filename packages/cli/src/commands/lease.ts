@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Keypair } from '@stellar/stellar-sdk';
@@ -86,25 +86,22 @@ export interface SessionStore {
 }
 
 export class SessionStoreError extends Error {
-  constructor(
-    readonly code: 'missing' | 'corrupt' | 'unreadable' | 'locked',
-    path: string,
-  ) {
-    if (code === 'locked') {
-      super(
-        `Cannot write session store at ${path}: locked. Another keylease process holds ` +
-          `${path}.lock; wait for it to finish, or delete the lock file if no keylease ` +
-          'command is running.',
-      );
-    } else {
-      const guidance =
-        code === 'missing'
-          ? 'Run `keylease acquire` to create a stored lease.'
-          : code === 'corrupt'
-            ? 'Back up or repair the file, then run this command again.'
-            : 'Check file permissions and try again.';
-      super(`Cannot read session store at ${path}: ${code}. ${guidance}`);
-    }
+  readonly code: 'missing' | 'corrupt' | 'unreadable' | 'locked';
+
+  constructor(code: 'missing' | 'corrupt' | 'unreadable' | 'locked', path: string) {
+    const guidance = code === 'missing'
+      ? 'Run `keylease acquire` to create a stored lease.'
+      : code === 'corrupt'
+        ? 'Back up or repair the file, then run this command again.'
+        : 'Check file permissions and try again.';
+    const message = code === 'locked'
+      ? `Cannot write session store at ${path}: locked. Another keylease process holds ` +
+        `${path}.lock; wait for it to finish, or delete the lock file if no keylease ` +
+        'command is running.'
+      : `Cannot read session store at ${path}: ${code}. ${guidance}`;
+    // Keep a single root super call: the built CLI must initialize fields after Error.
+    super(message);
+    this.code = code;
     this.name = 'SessionStoreError';
   }
 }
@@ -181,13 +178,13 @@ async function writeAtomic(path: string, contents: string): Promise<void> {
 
 export interface AcquireDeps {
   createClient?: (args: AcquireArgs) => Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'>;
-  createClient?: (args: AcquireArgs) => Pick<SorobanClient, 'createLease' | 'quote'>;
   store?: SessionStore;
   now?: () => number;
   readSecretFromStdin?: () => Promise<string>;
 }
 
 export interface EnvDeps {
+  chmod?: (path: string, mode: number) => Promise<void>;
   store?: SessionStore;
   readFile?: (path: string) => Promise<string>;
   writeFile?: (path: string, contents: string) => Promise<void>;
@@ -198,6 +195,25 @@ export interface QuoteDeps {
   createClient?: (args: QuoteArgs) => Pick<SorobanClient, 'quote'>;
 }
 
+
+
+/**
+ * Restricts a written env file to the owner. `fs.writeFile({ mode })` only
+ * applies on creation, so an existing 0644 `.env` would otherwise keep its
+ * world-readable permissions while receiving a bearer token. Platforms without
+ * POSIX modes (e.g. Windows) raise here; the command must not fail because of
+ * that, so the error is swallowed.
+ */
+async function restrictEnvFile(
+  path: string,
+  chmodFile: (path: string, mode: number) => Promise<void>,
+): Promise<void> {
+  try {
+    await chmodFile(path, 0o600);
+  } catch {
+    // Best effort: chmod is unsupported or denied on this platform/filesystem.
+  }
+}
 function isLeaseSession(value: unknown): value is LeaseSession {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const session = value as Record<string, unknown>;
@@ -475,7 +491,6 @@ export function parseConsumerSecret(secret: string): Keypair {
 function defaultCreateClient(
   args: AcquireArgs,
 ): Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'> {
-function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
@@ -581,19 +596,20 @@ export async function acquireCommand(
   const createClient = deps.createClient ?? defaultCreateClient;
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
+  const secret = args.secret === '-' ? await resolveConsumerSecret('-', deps) : args.secret;
+  const consumer = secret === undefined ? undefined : parseConsumerSecret(secret);
+  if (!args.dryRun && consumer === undefined) throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
   const client = createClient(args);
   const quotedPricePaid = await client.quote(args.service, args.calls);
   if (
     !Number.isSafeInteger(quotedPricePaid) ||
-    quotedPricePaid <= 0 ||
-    quotedPricePaid % args.calls !== 0
+    quotedPricePaid <= 0
   ) {
     throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
-  const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
+  }
 
   if (args.dryRun) {
-    const client = createClient(args);
-    const price = await client.quote(args.service, args.calls);
+    const price = quotedPricePaid;
     const expiresAt = Math.floor(now() / 1000) + args.duration;
     renderDryRunOutput(
       {
@@ -610,7 +626,7 @@ export async function acquireCommand(
     return 0;
   }
 
-  if (consumer === undefined || args.secret === undefined) {
+  if (consumer === undefined || secret === undefined) {
     throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
   }
 
@@ -701,7 +717,21 @@ export function mergeEnv(existing: string, entries: Record<string, string>): str
     const rawVal = match[3] ?? '';
     if (key in entries && !emitted.has(key)) {
       emitted.add(key);
-      return `${exportPrefix}${key}=${quoteEnvValue(entries[key] as string)}`;
+      let quote = '';
+      let escaped = false;
+      let comment = '';
+      for (let i = 0; i < rawVal.length; i += 1) {
+        const char = rawVal[i];
+        if (escaped) { escaped = false; continue; }
+        if (char === '\\' && quote !== "'") { escaped = true; continue; }
+        if (quote) { if (char === quote) quote = ''; continue; }
+        if (char === "'" || char === '"') { quote = char; continue; }
+        if (char === '#' && i > 0 && /\s/.test(rawVal[i - 1] ?? '')) {
+          comment = rawVal.slice(0, i).match(/\s+$/)?.[0] + rawVal.slice(i);
+          break;
+        }
+      }
+      return `${exportPrefix}${key}=${quoteEnvValue(entries[key] as string)}${comment}`;
     }
     if (key in entries) return null; // drop duplicates
     return line;
@@ -742,6 +772,7 @@ export async function envCommand(
   const now = deps.now ?? (() => Date.now());
   const currentSeconds = Math.floor(now() > 1e11 ? now() / 1000 : now());
 
+  const chmodFile = deps.chmod ?? chmod;
   const rawSessions = await store.load();
   const allSessions = migrateSessionsV1ToV2(rawSessions);
   const sessions = allSessions[args.service];

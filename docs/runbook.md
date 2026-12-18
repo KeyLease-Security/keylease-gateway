@@ -826,3 +826,81 @@ an aborted connection). Nothing is refunded.
 
 The per-request upstream timeout (15 s) is a `buildProxyServer` option, not an
 environment variable in this version.
+
+
+## Two proxy replicas and global quota
+
+Pin both proxies and the CLI to the **same tested release/commit** and check
+the contract ABI/version before adding a second replica. An image tag is not a
+substitute for a compatible deployment. Each process computes
+`max(local_calls, on_chain_calls_used)`; those local counters are neither
+summed nor atomically shared. With ten calls remaining, two replicas may each
+serve ten before either observes the other's batch. Sticky routing keeps one
+lease on one process during normal operation, but failover and restarts reopen
+that window. Restarts lose local counters and crashes lose uncommitted batches.
+
+With a registered gateway secret, each process eventually flushes to the same
+on-chain counter (defaults: 50 calls / 10 seconds). A read cache can delay what
+the other replica sees for another 30 seconds. Requeued ambiguous submissions
+can double-count; an unavailable RPC is not evidence that a commit failed on
+chain. Check transaction results before manual reconciliation and avoid
+committing the same calls twice. Without the registered gateway secret,
+replicas never reconcile served calls on chain at all.
+
+For a smaller visibility window on **both** replicas, start with:
+
+```bash
+export KEYLEASE_QUOTA_BATCH=1
+export KEYLEASE_QUOTA_FLUSH_MS=1000
+export KEYLEASE_CACHE_TTL_MS=1000
+# Inject the registered KEYLEASE_GATEWAY_SECRET using your secret manager.
+```
+
+These settings increase transactions/RPC reads and reduce batching efficiency;
+monitor fees, RPC capacity, retries and pending counts. They do **not** enforce
+a strict global limit under concurrent requests, crashes or stale RPC replies.
+Strict shared quotas need an atomic coordinator/reservation scheme and durable
+reconciliation (or one authoritative process per lease with controlled failover).
+The current proxy has no such shared coordinator. See
+[batching and reconciliation](../README.md#quota-batching-and-on-chain-reconciliation)
+and [quota drift recovery](#3-quota-drift-and-crash-recovery) before scaling.
+
+## Browser CORS preflight troubleshooting
+
+A browser sends `OPTIONS` before a cross-origin request carrying Authorization.
+Preflight must reach the proxy unauthenticated: it supplies the **names** of
+future headers, not a bearer token. The proxy handles a valid preflight before
+lease verification, quota consumption and upstream forwarding. Test the same
+origin, method and headers the browser requests:
+
+```bash
+curl --include --request OPTIONS http://127.0.0.1:8080/v1/weather \
+  -H 'Origin: https://app.example.com' \
+  -H 'Access-Control-Request-Method: GET' \
+  -H 'Access-Control-Request-Headers: authorization,content-type'
+```
+
+For that origin, configure and restart the proxy:
+
+```bash
+export KEYLEASE_CORS_ALLOWED_ORIGINS=https://app.example.com
+export KEYLEASE_CORS_ALLOWED_HEADERS=authorization,content-type,x-request-id
+```
+
+Success is **204 plus matching Access-Control-Allow-Origin** and an
+Access-Control-Allow-Headers value containing every requested header. Inspect
+Access-Control-Allow-Methods too. Status 204 by itself is insufficient: a denied
+origin receives no allow-origin header, so the browser still blocks it. Use the
+exact scheme/host/port; avoid path suffixes. Responses vary on Origin and the
+default preflight cache max-age is 600 seconds, so clear the browser cache when
+changing configuration. Credentialed CORS requires explicit allowed origins;
+a wildcard is not a credentialed-origin policy.
+
+An OPTIONS request missing Origin or Access-Control-Request-Method is not a
+browser preflight and can fall through to normal authentication. Confirm the
+load balancer forwards OPTIONS and the CORS headers. A successful preflight
+does not authenticate the subsequent GET; send its bearer token normally.
+Browser `KEYLEASE_CORS_ALLOWED_HEADERS` controls what JavaScript may send;
+`KEYLEASE_FORWARD_HEADERS` controls which headers the upstream receives and is
+a separate trust boundary. See the full
+[proxy configuration table](../README.md#proxy-configuration).

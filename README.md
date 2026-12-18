@@ -196,31 +196,86 @@ sequenceDiagram
 <!-- Generated from scripts/demo/quickstart.sh; placeholder until the GIF is recorded. -->
 ![Animated KeyLease quickstart](./docs/media/quickstart.gif)
 
-```bash
-pnpm install
-pnpm build
+Use Bash, Node ≥20.11 and the repository's pinned pnpm. Start in the repository
+root with a **funded testnet consumer account**; get test XLM from
+[Friendbot](https://friendbot.stellar.org/). The address below comes from
+[`deployments.json`](./deployments.json). Never paste a real seed into this
+README, a terminal recording, or a command argument. `read -s` hides the prompt
+and `--secret -` reads the seed from stdin. Leave shell tracing (`set -x`) off.
 
-# The contract is already deployed on testnet:
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+repo_root="$PWD"
+export KEYLEASE_NETWORK=testnet
+export KEYLEASE_RPC_URL=https://soroban-testnet.stellar.org
 export KEYLEASE_CONTRACT_ID=CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC
 
-# 1. inspect the demo lease created at deploy time (25 prepaid calls)
-node packages/cli/dist/index.js status --lease 1
+# Secret placeholder: <FUNDED_TESTNET_CONSUMER_SECRET>; enter it at the prompt.
+read -rsp 'Funded testnet consumer seed: ' consumer_seed; printf '\n'
+demo_dir=$(mktemp -d)
+chmod 700 "$demo_dir"
+# Keep the bearer token out of stdout; session/env files stay in this private dir.
+(cd "$demo_dir" && printf '%s\n' "$consumer_seed" | \
+  node "$repo_root/packages/cli/dist/index.js" acquire \
+    --service weather-api --calls 25 --duration 3600 --secret - --quiet)
+unset consumer_seed
+(cd "$demo_dir" && node "$repo_root/packages/cli/dist/index.js" env \
+  --service weather-api --file "$demo_dir/session.env")
+# Expected: Wrote 7 keys to <temporary directory>/session.env
+set -a
+source "$demo_dir/session.env"
+set +a
+node packages/cli/dist/index.js status --lease "$KEYLEASE_LEASE_ID"
+# Expected shape (ids, amounts and dates vary):
+# Lease <id>
+#   network    : testnet
+#   service    : weather-api
+#   calls      : 0/25
+#   remaining  : 25
 
-# 2. prepay your own lease (needs a funded testnet account + XLM)
-node packages/cli/dist/index.js acquire \
-  --service weather-api --calls 25 --duration 3600 --secret "$STELLAR_SECRET"
+# A local protected API makes the example reproducible without a third party.
+node scripts/demo/upstream.mjs 8081 &
+upstream_pid=$!
+# This one-request, one-process demo intentionally uses local quota only.
+# Production needs the registered gateway seed from your secret manager:
+# KEYLEASE_GATEWAY_SECRET=<REGISTERED_TESTNET_GATEWAY_SECRET>
+unset KEYLEASE_GATEWAY_SECRET
+export KEYLEASE_UPSTREAM_URL=http://127.0.0.1:8081
+export HOST=127.0.0.1 PORT=8080
+node packages/proxy/dist/index.js > "$demo_dir/proxy.log" 2>&1 &
+proxy_pid=$!
+for attempt in {1..30}; do
+  if curl --fail --silent http://127.0.0.1:8080/healthz >/dev/null; then break; fi
+  sleep 1
+done
+curl --fail-with-body --include \
+  -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" \
+  http://127.0.0.1:8080/v1/weather
+# Expected: HTTP/1.1 200 OK
+# x-keylease-lease-id: <your new lease id>
+# x-keylease-calls-remaining: 24
+# {"demo":"weather-api","path":"/v1/weather"}
 
-# 3. write the session keys for shell/CI use
-node packages/cli/dist/index.js env --service weather-api
+kill "$proxy_pid" "$upstream_pid"
+unset KEYLEASE_SESSION_TOKEN
+# The prepaid lease remains on testnet; after expiry use settle, or revoke it
+# with the consumer's signer. Remove the private local demo files when done:
+rm -rf -- "$demo_dir"
+```
 
-# 4. run the proxy in front of the protected API
-export KEYLEASE_UPSTREAM_URL=https://api.example.com
-export KEYLEASE_GATEWAY_SECRET="$KEYLEASE_GATEWAY_SECRET"   # registered gateway
-node packages/proxy/dist/index.js
+This demo does not commit served calls on chain. Do not use its local-only
+configuration for production, restarts, or multiple replicas. For a registered
+gateway, inject `KEYLEASE_GATEWAY_SECRET` from the secret manager and follow
+[quota reconciliation](#quota-batching-and-on-chain-reconciliation) and the
+[two-replica guide](./docs/runbook.md#two-proxy-replicas-and-global-quota).
+The checked-in source and the existing testnet deployment have different ABI
+versions; see [error compatibility](./docs/contract-error-coverage.md#deployment-compatibility).
 
-## Run the proxy container
+### Run the proxy container
 
-Published proxy images are available from GHCR for every `v*` release:
+Published proxy images are available from GHCR for `v*` releases. This uses the
+same local-only quota mode unless the registered gateway secret is injected:
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -230,18 +285,7 @@ docker run --rm -p 8080:8080 \
   ghcr.io/keylease-security/keylease-gateway/proxy:v0.1.0
 ```
 
-The container listens on port `8080` and exposes `GET /healthz` for
-readiness checks. Set `KEYLEASE_GATEWAY_SECRET` only on instances that should
-commit batched `use_call` quota updates on chain.
-
-# 5. call through it
-curl -H "Authorization: Bearer $KEYLEASE_SESSION_TOKEN" http://localhost:8080/v1/weather
-#   < x-keylease-lease-id: 2
-#   < x-keylease-calls-remaining: 24
-
-# 6. settle the lease after it expires (pays provider, refunds the rest)
-node packages/cli/dist/index.js settle --lease 2 --secret "$STELLAR_SECRET"
-```
+The container listens on port `8080`; `GET /healthz` is its liveness check.
 
 ### Record the demo
 
@@ -839,26 +883,31 @@ appended, so the table below is stable across additive releases:
 
 | Code | Variant | Meaning |
 | --- | --- | --- |
-| 1 | `AlreadyInitialized` | `init` ran more than once |
-| 2 | `NotInitialized` | `init` has not been called yet |
+| 1 | `AlreadyInitialized` | init ran more than once |
+| 2 | `NotInitialized` | init has not run |
 | 3 | `UnknownService` | Service id was never registered |
 | 4 | `ServiceInactive` | Service paused by its provider |
-| 5 | `LeaseNotFound` | No lease with that id (proxy → `403 lease_not_found`) |
+| 5 | `LeaseNotFound` | No lease with that id |
 | 6 | `LeaseInactive` | Lease revoked or settled |
-| 7 | `LeaseExpired` | Lease past `expires_at` |
-| 8 | `LeaseNotSettleable` | `settle` before expiry/exhaustion |
+| 7 | `LeaseExpired` | Lease past expires_at |
+| 8 | `LeaseNotSettleable` | settle before expiry/exhaustion |
 | 9 | `AlreadySettled` | Escrow already paid out |
-| 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation |
-| 14 | `Unauthorized` | Caller does not own the service it tried to change (`register_service`, `set_service_active`), or no admin handover is pending |
-| 9 | `AlreadySettled` | Escrow already paid out; also rejects `extend_lease` |
-| 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation; `extend_lease` uses 10 when both extension arguments are zero or `calls_limit` would overflow, 11 when expiry would overflow and 13 when the top-up price would overflow |
-| 15 | `InvalidConsumer` | `create_lease` consumer is the contract's own address |
-| 16 | `SameAdminAndGateway` | `init` rejects identical admin and gateway addresses |
+| 10 | `InvalidCalls` | Zero or out-of-range calls |
+| 11 | `InvalidDuration` | Zero or out-of-range lifetime |
+| 12 | `InvalidPrice` | Non-positive service price |
+| 13 | `InvalidAmount` | Amount multiplication overflow |
+| 14 | `Unauthorized` | Service ownership or admin handover validation failed |
+| 15 | `InvalidConsumer` | Consumer is the contract itself |
+| 16 | `BatchTooLarge` | More than 50 leases in a settlement batch |
+| 17 | `InvalidService` | Empty, invalid or overlong service id |
+| 18 | `SameAdminAndGateway` | Identical admin and gateway at init |
+| 19 | `Paused` | New leases blocked by emergency pause |
 
-`extend_lease` reuses the existing typed errors rather than adding a variant:
-code 5 for an unknown lease, 6 for an inactive lease, 7 for an expired lease and
-9 for a settled one. Full raising entry points are in
-[docs/troubleshooting.md](./docs/troubleshooting.md#contract-errors-errorcontract-n).
+The source contract is **0.4.0**. Existing codes 1–16 retain their values;
+17–19 complete variants referenced by the merged source. The existing testnet
+WASM exposes only 1–14. This change does not redeploy it. See the
+[complete trigger and CLI mapping matrix](./docs/contract-error-coverage.md)
+for executable coverage, compatibility and the separate host-auth error path.
 
 Escrow invariant: the contract only ever pays out `price_paid` once per lease,
 split as `used/total` to the provider and `price_paid - payable` to the consumer.

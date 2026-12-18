@@ -67,7 +67,7 @@ describe('resolveConfig inbound timeouts', () => {
   it('defaults keep-alive and request timeouts', () => {
     const config = resolveConfig(base);
     expect(config.keepAliveTimeoutMs).toBe(DEFAULT_KEEP_ALIVE_TIMEOUT_MS);
-    expect(config.requestTimeoutMs).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
+    expect(config.incomingRequestTimeoutMs).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
   });
 
   it('parses positive timeout values', () => {
@@ -77,7 +77,7 @@ describe('resolveConfig inbound timeouts', () => {
       KEYLEASE_REQUEST_TIMEOUT_MS: '2500',
     });
     expect(config.keepAliveTimeoutMs).toBe(15_000);
-    expect(config.requestTimeoutMs).toBe(2_500);
+    expect(config.incomingRequestTimeoutMs).toBe(2_500);
   });
 
   it('rejects zero, negative and non-numeric timeouts', () => {

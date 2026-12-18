@@ -93,9 +93,10 @@ interface SessionSummary {
 }
 
 function sessionSummaries(
-  sessions: Record<string, LeaseSession>,
+  sessions: Record<string, LeaseSession | LeaseSession[]>,
 ): SessionSummary[] {
   return Object.values(sessions)
+    .flatMap(value => Array.isArray(value) ? value : [value])
     .map((session) => ({
       service: session.service,
       lease_id: session.leaseId,
@@ -109,7 +110,7 @@ function formatExpiry(expiresAt: number): string {
   return Number.isNaN(date.getTime()) ? String(expiresAt) : date.toISOString();
 }
 
-async function loadSessions(store: SessionStore): Promise<Record<string, LeaseSession> | null> {
+async function loadSessions(store: SessionStore): Promise<Record<string, LeaseSession | LeaseSession[]> | null> {
   try {
     return await store.load();
   } catch (error) {

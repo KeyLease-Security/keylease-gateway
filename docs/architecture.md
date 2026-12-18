@@ -359,3 +359,16 @@ Transaction fees are paid by the gateway account.
   and lease verification decisions.
 - [`packages/proxy/src/quota.ts`](../packages/proxy/src/quota.ts) — batched
   on-chain quota commits.
+
+
+## Multiple replicas and quota visibility
+
+Two replicas maintain independent local counters. `max(local, on_chain)` is
+computed per process, not across processes; concurrent replicas can overserve
+before batches flush and caches refresh. Crashes lose pending in-memory calls,
+and ambiguous commit retries can overcount. Pin every replica and CLI to one
+tested release compatible with the deployed contract. Sticky routing and smaller
+batch/flush/cache settings reduce the window but cannot guarantee a strict
+global quota. Strict enforcement needs shared atomic reservations and durable
+reconciliation. See the [two-replica operating guide](./runbook.md#two-proxy-replicas-and-global-quota)
+and [batching design](../README.md#quota-batching-and-on-chain-reconciliation).

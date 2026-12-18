@@ -205,7 +205,10 @@ fn register_service_validates_service_id_length_and_charset() {
     // Valid: 1 char
     let single = String::from_str(&h.env, "a");
     assert_eq!(single.len(), MIN_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &single, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &single, &100)
+        .is_ok());
 
     // Valid: exactly 64 chars
     let max_len = String::from_str(
@@ -213,11 +216,17 @@ fn register_service_validates_service_id_length_and_charset() {
         "abcdefghijklmnopqrstuvwxyz0123456789.ABCDEF-GHIJKLMNOP_QRSTUVWXY",
     );
     assert_eq!(max_len.len(), MAX_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &max_len, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &max_len, &100)
+        .is_ok());
 
     // Valid: combination of allowed symbols
     let symbols = String::from_str(&h.env, "my_service-v1.0");
-    assert!(h.client.try_register_service(&h.provider, &symbols, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &symbols, &100)
+        .is_ok());
 }
 
 #[test]
@@ -366,7 +375,12 @@ fn create_lease_rejects_overflowing_and_excessive_durations() {
     // Upper bound exceeded (MAX_LEASE_DURATION + 1)
     let err = h
         .client
-        .try_create_lease(&h.consumer, &service_id(&h.env), &10, &(MAX_LEASE_DURATION + 1))
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &10,
+            &(MAX_LEASE_DURATION + 1),
+        )
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidDuration);
 
@@ -616,7 +630,8 @@ fn revoke_refunds_unused_calls_immediately() {
     let before = balance(&h, &h.consumer);
     let lease = h.client.revoke(&id);
     assert_eq!(balance(&h, &h.consumer), before + 9_000);
-    assert_eq!(balance(&h, &h.client.address), 1_000);
+    assert_eq!(balance(&h, &h.provider), 1_000);
+    assert_eq!(balance(&h, &h.client.address), 0);
     assert_eq!(h.client.remaining_calls(&id), 0);
     assert!(lease.settled);
 
@@ -1543,4 +1558,128 @@ mod upgrade {
         assert_eq!(err.unwrap(), Error::NotInitialized);
         assert_eq!(client.version(), String::from_str(&env, CONTRACT_VERSION));
     }
+}
+
+/// Every typed Error variant is reachable through a public entrypoint below.
+/// Intentionally unreachable typed variants: none. Missing signatures are host
+/// authorization errors, not Error::Unauthorized, and are covered separately.
+#[test]
+fn every_entrypoint_error_has_its_stable_numeric_code() {
+    macro_rules! assert_contract_code {
+        ($variant:ident, $code:literal, $call:expr) => {{
+            let actual = $call.unwrap_err().unwrap();
+            assert_eq!(actual, Error::$variant);
+            assert_eq!(actual as u32, $code);
+        }};
+    }
+    let h = setup();
+    assert_contract_code!(
+        AlreadyInitialized,
+        1,
+        h.client.try_init(&h.admin, &h.token, &h.gateway)
+    );
+    {
+        let env = Env::default();
+        let address = env.register(KeyleaseCore, ());
+        let client = KeyleaseCoreClient::new(&env, &address);
+        assert_contract_code!(NotInitialized, 2, client.try_get_config());
+    }
+    assert_contract_code!(
+        UnknownService,
+        3,
+        h.client.try_get_service(&service_id(&h.env))
+    );
+    register(&h);
+    h.client
+        .set_service_active(&h.provider, &service_id(&h.env), &false);
+    assert_contract_code!(
+        ServiceInactive,
+        4,
+        h.client
+            .try_create_lease(&h.consumer, &service_id(&h.env), &1, &60)
+    );
+    h.client
+        .set_service_active(&h.provider, &service_id(&h.env), &true);
+    assert_contract_code!(LeaseNotFound, 5, h.client.try_get_lease(&999));
+    let revoked = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+    h.client.revoke(&revoked);
+    assert_contract_code!(LeaseInactive, 6, h.client.try_use_call(&revoked, &1));
+    let expired = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &1, &1);
+    h.env.ledger().with_mut(|ledger| ledger.timestamp += 1);
+    assert_contract_code!(LeaseExpired, 7, h.client.try_use_call(&expired, &1));
+    let active = h
+        .client
+        .create_lease(&h.consumer, &service_id(&h.env), &1, &60);
+    assert_contract_code!(LeaseNotSettleable, 8, h.client.try_settle(&active));
+    h.client.use_call(&active, &1);
+    h.client.settle(&active);
+    assert_contract_code!(AlreadySettled, 9, h.client.try_settle(&active));
+    assert_contract_code!(
+        InvalidCalls,
+        10,
+        h.client.try_quote(&service_id(&h.env), &0)
+    );
+    assert_contract_code!(
+        InvalidDuration,
+        11,
+        h.client
+            .try_create_lease(&h.consumer, &service_id(&h.env), &1, &0)
+    );
+    assert_contract_code!(
+        InvalidPrice,
+        12,
+        h.client
+            .try_register_service(&h.provider, &service_id(&h.env), &0)
+    );
+    h.client
+        .register_service(&h.provider, &service_id(&h.env), &i128::MAX);
+    assert_contract_code!(
+        InvalidAmount,
+        13,
+        h.client.try_quote(&service_id(&h.env), &2)
+    );
+    let stranger = Address::generate(&h.env);
+    assert_contract_code!(
+        Unauthorized,
+        14,
+        h.client
+            .try_register_service(&stranger, &service_id(&h.env), &1)
+    );
+    assert_contract_code!(
+        InvalidConsumer,
+        15,
+        h.client
+            .try_create_lease(&h.contract_id, &service_id(&h.env), &1, &60)
+    );
+    let ids = SVec::from_array(&h.env, [0u64; 51]);
+    assert_contract_code!(BatchTooLarge, 16, h.client.try_settle_many(&ids));
+    assert_contract_code!(
+        InvalidService,
+        17,
+        h.client
+            .try_register_service(&h.provider, &String::from_str(&h.env, ""), &1)
+    );
+    {
+        let env = Env::default();
+        let address = env.register(KeyleaseCore, ());
+        let client = KeyleaseCoreClient::new(&env, &address);
+        let admin = Address::generate(&env);
+        let token = Address::generate(&env);
+        assert_contract_code!(
+            SameAdminAndGateway,
+            18,
+            client.try_init(&admin, &token, &admin)
+        );
+    }
+    h.client.set_paused(&true);
+    assert_contract_code!(
+        Paused,
+        19,
+        h.client
+            .try_create_lease(&h.consumer, &service_id(&h.env), &1, &60)
+    );
 }

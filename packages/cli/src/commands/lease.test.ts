@@ -1,9 +1,11 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Keypair } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  resolveConsumerSecret,
+  quoteCommand,
   acquireCommand,
   envCommand,
   envEntriesFor,
@@ -207,7 +209,7 @@ describe('acquireCommand', () => {
         store,
         createClient: () => ({
           quote: async () => 7_000,
-          quote: async () => 0,
+
           createLease: async (params) => {
             calls.push({
               service: params.service,
@@ -284,6 +286,8 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 10000,
+          getLeaseState: async () => ({ leaseId: 'lease-new', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 10, callsUsed: 0, pricePaid: 10000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-new', txHash: null }),
         }),
       },
@@ -327,6 +331,8 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 15000,
+          getLeaseState: async () => ({ leaseId: 'lease-1', service: 'weather-api', consumer: consumer.publicKey(), provider: 'GPROVIDER', callsLimit: 15, callsUsed: 0, pricePaid: 15000, expiresAt: 1700000600, active: true, settled: false }),
           createLease: async () => ({ leaseId: 'lease-1', txHash: 'new-hash' }),
         }),
       },
@@ -357,7 +363,7 @@ describe('acquireCommand', () => {
         store: memoryStore(),
         createClient: () => ({
           quote: async () => 2_000,
-          quote: async () => 0,
+
           createLease: async () => ({ leaseId: 'lease-json', txHash: 'beef' }),
           getLeaseState: async () => ({
             leaseId: 'lease-json',
@@ -419,8 +425,8 @@ describe('acquireCommand', () => {
     );
 
     expect(sequence).toEqual(['quote', 'create']);
-    expect(store.sessions['weather-api']?.pricePaid).toBe(4_000);
-    expect(store.sessions['weather-api']?.pricePerCall).toBe(2_000);
+    expect(store.sessions['weather-api']?.[0]?.pricePaid).toBe(4_000);
+    expect(store.sessions['weather-api']?.[0]?.pricePerCall).toBe(2_000);
     expect(err.join('\n')).toContain('quoted 2000, but the lease escrowed 4000');
   });
 
@@ -947,7 +953,7 @@ describe('envCommand', () => {
     const { chmod } = await import('node:fs/promises');
     await chmod(target, 0o644);
 
-    expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store })).toBe(0);
+    expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store, now: () => NOW_MS })).toBe(0);
 
     const mode = (await stat(target)).mode & 0o777;
     expect(mode).toBe(0o600);
@@ -963,7 +969,8 @@ describe('envCommand', () => {
       io,
       {
         store,
-        chmod: async () => {
+        now: () => NOW_MS,
+      chmod: async () => {
           throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
         },
       },
@@ -1040,8 +1047,8 @@ describe('fileSessionStore', () => {
     });
 
     const reloaded = await fileSessionStore(dir).load();
-    expect(reloaded['weather-api']?.leaseId).toBe('lease-1');
-    expect(reloaded['weather-api']?.pricePaid).toBe(12_000);
+    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-1');
+    expect(reloaded['weather-api']?.[0]?.pricePaid).toBe(12_000);
   });
 
   it('continues to load legacy sessions without cost fields', async () => {
@@ -1065,10 +1072,11 @@ describe('fileSessionStore', () => {
     );
 
     await expect(fileSessionStore(dir).load()).resolves.toMatchObject({
-      'weather-api': { leaseId: 'lease-old' },
+      'weather-api': [{ leaseId: 'lease-old' }],
     });
+    const reloaded = await fileSessionStore(dir).load();
     expect(reloaded['weather-api']).toHaveLength(1);
-    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-1');
+    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-old');
   });
 
   it('migrates v1 format (single session) to v2 format (array)', async () => {

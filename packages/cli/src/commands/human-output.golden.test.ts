@@ -131,6 +131,7 @@ describe('human-readable command output', () => {
             save: async () => {},
             saveAll: async () => {},
           },
+          now: () => 1_700_000_000_000,
           readFile: async () => '',
           writeFile: async () => {},
         },

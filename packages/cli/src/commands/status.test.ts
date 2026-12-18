@@ -191,7 +191,7 @@ describe('statusCommand --lease', () => {
 
     const output = out.join('\n');
     expect(output).toContain('network    : testnet');
-    expect(output).toContain('contract   : CC2YHTV3...UOXDA3KRC');
+    expect(output).toContain('contract   : CC2YHTV3...OXDA3KRC');
   });
 
   it('includes network and truncated contract id in JSON output', async () => {
@@ -212,7 +212,7 @@ describe('statusCommand --lease', () => {
 
     const result = JSON.parse(out.join('\n')) as Record<string, unknown>;
     expect(result.network).toBe('mainnet');
-    expect(result.contract_id).toBe('CC2YHTV3...UOXDA3KRC');
+    expect(result.contract_id).toBe('CC2YHTV3...OXDA3KRC');
   });
 
   it('resolves network from args when not provided in deps', async () => {
@@ -249,7 +249,7 @@ describe('statusCommand --lease', () => {
     expect(out.join('\n')).toContain('network    : testnet');
   });
 
-  it('omits network and contract when not provided', async () => {
+  it('defaults the network and omits an absent contract even with undefined dependencies', async () => {
     const { io, out } = captureIo();
     const provider: LeaseStateProvider = {
       getLeaseState: vi.fn(async () => makeLease()),
@@ -267,7 +267,7 @@ describe('statusCommand --lease', () => {
 
     const output = out.join('\n');
     expect(output).toContain('Lease 42');
-    expect(output).not.toContain('network');
+    expect(output).toContain('network    : testnet');
     expect(output).not.toContain('contract');
   });
 });

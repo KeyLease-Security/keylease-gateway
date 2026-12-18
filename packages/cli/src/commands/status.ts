@@ -98,10 +98,8 @@ async function checkTokenOnChain(
   try {
     payload = parseSessionToken(args.token ?? '').payload;
   } catch (error) {
-    if (args.json) {
-      renderError(error, io, true);
-      return 1;
-    }
+    renderError(new TokenVerificationError('malformed_token', `could not parse kls1.<redacted>: ${redactToken(error instanceof Error ? error.message : String(error))}`), io, args.json);
+    if (args.json) return 1;
     const detail =
       error instanceof TokenVerificationError ? error.message : String(error);
     const checks: TokenChainChecks = {
@@ -196,10 +194,12 @@ async function checkTokenOnChain(
   return Object.values(checks).every((check) => check.passed) ? 0 : 1;
 }
 
-function renderState(state: LeaseState, io: CliIo, json: boolean): void {
+function renderState(state: LeaseState, io: CliIo, json: boolean, networkName: string | undefined, contractId: string | undefined, nowSeconds: number): void {
+  const remainingCalls = state.active && !state.settled && state.expiresAt > nowSeconds ? Math.max(0, state.callsLimit - state.callsUsed) : 0;
+  const expired = state.expiresAt <= nowSeconds;
   const pricePerCall = state.pricePaid / state.callsLimit;
   if (json) {
-    io.out(JSON.stringify({ ...state, pricePerCall }, null, 2));
+    io.out(JSON.stringify({ ...state, pricePerCall, remainingCalls, network: networkName, contract_id: contractId }, null, 2));
     return;
   }
   io.out(`Lease ${state.leaseId}`);
@@ -262,13 +262,13 @@ export async function statusCommand(
   }
 
   const createClient = deps.createClient ?? defaultCreateClient;
-  const state = await createClient(args).getLeaseState(args.lease);
+  const state = await (deps.leaseStateProvider ?? createClient(args)).getLeaseState(args.lease);
   
   // Resolve network name and truncated contract id
   const networkName = deps.networkName ?? args.network ?? 'testnet';
   const contractId = deps.contractId ?? args.contract;
   const contractIdTruncated = contractId ? `${contractId.slice(0, 8)}...${contractId.slice(-8)}` : undefined;
   
-  renderState(state, io, args.json, networkName, contractIdTruncated);
+  renderState(state, io, args.json, networkName, contractIdTruncated, Math.floor((deps.now ?? Date.now)() / 1000));
   return 0;
 }

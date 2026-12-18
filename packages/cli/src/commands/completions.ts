@@ -10,6 +10,10 @@ export const COMPLETION_NETWORKS = ['testnet', 'mainnet', 'local'] as const;
 
 /** Human descriptions for every option in {@link COMPLETION_FLAGS}. */
 export const FLAG_DESCRIPTIONS: Record<string, string> = {
+  '--fee': 'transaction inclusion fee',
+  '--timeout': 'transaction envelope timeout',
+  '--count': 'calls to commit',
+  '--quiet': 'suppress human success output',
   '--service': 'service identifier',
   '--calls': 'number of calls to prepay',
   '--duration': 'lease lifetime in seconds',
@@ -29,7 +33,7 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
 };
 
 /** Options that take a value; every other option is a boolean switch. */
-export const VALUE_FLAGS: readonly string[] = [
+export const VALUE_FLAGS: readonly string[] = ['--fee', '--timeout', '--count',
   '--service',
   '--calls',
   '--duration',
@@ -48,7 +52,7 @@ export interface CompletionCommand {
   flags: readonly string[];
 }
 
-const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json'] as const;
+const GLOBAL_FLAGS = ['--quiet', '--help', '--version', '--network', '--rpc', '--contract', '--json'] as const;
 
 /**
  * The single command/flag table every shell script is rendered from. Keep it
@@ -59,7 +63,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'acquire',
     summary: 'Prepay a lease and mint a session bearer token',
-    flags: ['--service', '--calls', '--duration', '--secret', '--dry-run', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--fee', '--timeout', '--service', '--calls', '--duration', '--secret', '--dry-run', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'env',
@@ -96,6 +100,9 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     summary: 'Print a completion script for a shell',
     flags: ['--help'],
   },
+  { name: 'quote', summary: 'Read the price of a call batch', flags: ['--service', '--calls', ...GLOBAL_FLAGS] },
+  { name: 'whoami', summary: 'Inspect resolved configuration', flags: ['--secret', ...GLOBAL_FLAGS] },
+  { name: 'use-call', summary: 'Commit consumed calls', flags: ['--lease', '--count', '--secret', ...GLOBAL_FLAGS] },
   { name: 'help', summary: 'Show help', flags: [] },
   { name: 'version', summary: 'Show the CLI version', flags: [] },
 ];
