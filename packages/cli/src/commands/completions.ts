@@ -12,10 +12,13 @@ export const COMPLETION_NETWORKS = ['testnet', 'mainnet', 'local'] as const;
 export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--service': 'service identifier',
   '--calls': 'number of calls to prepay',
+  '--count': 'number of calls to commit',
   '--duration': 'lease lifetime in seconds',
   '--secret': 'stellar secret seed of the consumer',
   '--dry-run': 'quote the price without acquiring',
   '--lease': 'on-chain lease id',
+  '--fee': 'transaction fee in stroops',
+  '--timeout': 'transaction timeout in seconds',
   '--token': 'session bearer token',
   '--check-chain': 'also check the lease over Soroban RPC',
   '--file': 'target env file',
@@ -24,6 +27,7 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--contract': 'keylease-core contract id',
   '--prune': 'remove expired sessions',
   '--json': 'machine-readable JSON output',
+  '--quiet': 'suppress human-readable output',
   '--help': 'show help',
   '--version': 'show the CLI version',
 };
@@ -32,9 +36,12 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
 export const VALUE_FLAGS: readonly string[] = [
   '--service',
   '--calls',
+  '--count',
   '--duration',
   '--secret',
   '--lease',
+  '--fee',
+  '--timeout',
   '--token',
   '--file',
   '--network',
@@ -48,7 +55,7 @@ export interface CompletionCommand {
   flags: readonly string[];
 }
 
-const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json'] as const;
+const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json', '--quiet'] as const;
 
 /**
  * The single command/flag table every shell script is rendered from. Keep it
@@ -59,7 +66,12 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'acquire',
     summary: 'Prepay a lease and mint a session bearer token',
-    flags: ['--service', '--calls', '--duration', '--secret', '--dry-run', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--service', '--calls', '--duration', '--secret', '--dry-run', '--network', '--rpc', '--contract', '--fee', '--timeout', '--json', '--quiet', '--help'],
+  },
+  {
+    name: 'quote',
+    summary: 'Quote the price of a call batch without signing',
+    flags: ['--service', '--calls', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'env',
@@ -74,17 +86,27 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'settle',
     summary: 'Settle a lease: provider payout and consumer refund',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--fee', '--timeout', '--json', '--help'],
   },
   {
     name: 'revoke',
     summary: 'End a lease early and refund its unused calls',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--fee', '--timeout', '--json', '--help'],
   },
   {
     name: 'release',
     summary: 'Release an expired lease to claim the consumer refund',
     flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'use-call',
+    summary: 'Manually commit served calls on chain',
+    flags: ['--lease', '--count', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'whoami',
+    summary: 'Show resolved configuration and stored sessions',
+    flags: ['--network', '--rpc', '--contract', '--secret', '--json', '--help'],
   },
   {
     name: 'sessions',

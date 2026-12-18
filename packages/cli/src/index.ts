@@ -4,12 +4,14 @@ import { pathToFileURL } from 'node:url';
 import {
   acquireCommand,
   envCommand,
-  resolveConsumerSecret,
+  quoteCommand,
   type AcquireArgs,
   type AcquireDeps,
   type EnvArgs,
   type EnvDeps,
   type NetworkArgs,
+  type QuoteArgs,
+  type QuoteDeps,
 } from './commands/lease.js';
 import { statusCommand, type StatusArgs, type StatusDeps } from './commands/status.js';
 import {
@@ -17,6 +19,8 @@ import {
   revokeCommand,
   settleCommand,
   useCallCommand,
+  type ReleaseArgs,
+  type ReleaseDeps,
   type RevokeArgs,
   type RevokeDeps,
   type SettleArgs,
@@ -41,7 +45,12 @@ import {
   type KeyleaseConfigFile,
   type ResolvedConfig,
 } from './config.js';
-import { CliError, redactToken } from './errors.js';
+import {
+  whoamiCommand,
+  type WhoamiArgs,
+  type WhoamiDeps,
+} from './commands/config.js';
+import { CliError } from './errors.js';
 import { renderError } from './error-renderer.js';
 
 export { CliError, redactToken } from './errors.js';
@@ -62,11 +71,14 @@ export interface CliIo {
 
 export type CommandName =
   | 'acquire'
+  | 'quote'
   | 'env'
   | 'status'
   | 'settle'
   | 'revoke'
   | 'release'
+  | 'use-call'
+  | 'whoami'
   | 'sessions'
   | 'completions';
 
@@ -80,6 +92,8 @@ export type Invocation =
   | { command: 'settle'; args: SettleArgs }
   | { command: 'revoke'; args: RevokeArgs }
   | { command: 'release'; args: ReleaseArgs }
+  | { command: 'use-call'; args: UseCallArgs }
+  | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'sessions'; args: SessionsArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
@@ -90,7 +104,9 @@ export interface RunDeps {
   status?: StatusDeps;
   settle?: SettleDeps;
   revoke?: RevokeDeps;
+  release?: ReleaseDeps;
   'use-call'?: UseCallDeps;
+  whoami?: WhoamiDeps;
   sessions?: SessionsDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
@@ -179,6 +195,12 @@ function requireLeaseIds(values: ParsedOptions): string[] {
   return [...new Set(leaseIds)];
 }
 
+function requireSingleLease(values: ParsedOptions): string {
+  const value = optionalString(values, 'lease');
+  if (value === undefined) throw new CliError('--lease is required', 'missing_option');
+  return value;
+}
+
 function requirePositiveInt(values: ParsedOptions, name: keyof ParsedOptions): number {
   const raw = requireString(values, name);
   return parsePositiveInt(raw, name);
@@ -200,15 +222,6 @@ function parsePositiveInt(raw: string, name: keyof ParsedOptions): number {
   return parsed;
 }
 
-function requireDuration(values: ParsedOptions): number {
-  const duration = requirePositiveInt(values, 'duration');
-  if (duration > MAX_DURATION_SECONDS) {
-    throw new CliError(
-      `--duration must not exceed ${MAX_DURATION_SECONDS} seconds (365 days), got ${duration}`,
-      'invalid_option',
-    );
-  }
-  return duration;
 function validateRpcUrl(url: string): void {
   // Validate RPC URL at parse time to catch typos early
   let parsed: URL;
@@ -302,8 +315,29 @@ function serviceFrom(values: ParsedOptions, options: ParseOptions): string {
  * Turns a raw argv slice into a typed invocation. Pure and side-effect free so
  * CLI parameter parsing can be unit tested directly.
  */
+export const QUIET_FLAG = '--quiet';
+
+/**
+ * Extracts global flags that may appear anywhere in argv. `--quiet` is
+ * stripped before command parsing so `keylease --quiet acquire ...` and
+ * `keylease acquire --quiet ...` behave the same.
+ */
+export function extractGlobalFlags(argv: string[]): { argv: string[]; quiet: boolean } {
+  const rest: string[] = [];
+  let quiet = false;
+  for (const arg of argv) {
+    if (arg === QUIET_FLAG) {
+      quiet = true;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { argv: rest, quiet };
+}
+
 export function parseArgv(argv: string[], options: ParseOptions = {}): Invocation {
-  const [rawCommand, ...rest] = argv;
+  const { argv: commandArgv } = extractGlobalFlags(argv);
+  const [rawCommand, ...rest] = commandArgv;
 
   if (rawCommand === undefined || rawCommand === 'help' || rawCommand === '--help' || rawCommand === '-h') {
     return { command: 'help' };
@@ -320,15 +354,8 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
   switch (rawCommand) {
     case 'acquire': {
       ensureNoPositionals(positionals);
+      const service = serviceFrom(values, options);
       const dryRun = values['dry-run'] === true;
-      const secret = optionalString(values, 'secret');
-      if (!dryRun && secret === undefined) {
-        throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
-      }
-      const calls = requirePositiveInt(values, 'calls');
-      if (calls > MAX_CALLS) {
-        throw new CliError(`--calls cannot exceed ${MAX_CALLS}, got ${calls}`, 'invalid_option');
-      }
       const duration = requirePositiveInt(values, 'duration');
       if (duration > MAX_DURATION) {
         throw new CliError(
@@ -336,13 +363,20 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           'invalid_option',
         );
       }
+      const calls = requirePositiveInt(values, 'calls');
+      if (calls > MAX_CALLS) {
+        throw new CliError(`--calls cannot exceed ${MAX_CALLS}, got ${calls}`, 'invalid_option');
+      }
+      const secret = optionalString(values, 'secret');
+      if (!dryRun && secret === undefined) {
+        throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
+      }
       const args: AcquireArgs = {
         ...transactionArgs(values),
-        service: requireString(values, 'service'),
         ...networkArgs(values),
-        service: serviceFrom(values, options),
-        calls: requirePositiveInt(values, 'calls'),
-        duration: requireDuration(values),
+        service,
+        calls,
+        duration,
         secret,
         dryRun,
         json: values.json === true,
@@ -417,7 +451,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         command: 'use-call',
         args: {
           ...networkArgs(values),
-          lease: requireString(values, 'lease'),
+          lease: requireSingleLease(values),
           count: requirePositiveInt(values, 'count'),
           secret: requireString(values, 'secret'),
           json: values.json === true,
@@ -430,7 +464,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         command: 'release',
         args: {
           ...networkArgs(values),
-          lease: requireString(values, 'lease'),
+          lease: requireSingleLease(values),
           secret: requireString(values, 'secret'),
           json: values.json === true,
         },
@@ -461,9 +495,18 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
       }
       return { command: 'completions', args: { shell } };
     }
+    case 'whoami': {
+      ensureNoPositionals(positionals);
+      const args: WhoamiArgs = {
+        ...networkArgs(values),
+        secret: optionalString(values, 'secret'),
+        json: values.json === true,
+      };
+      return { command: 'whoami', args };
+    }
     default:
       throw new CliError(
-        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions or completions)`,
+        `unknown command "${rawCommand}" (expected acquire, quote, env, status, settle, revoke, release, use-call, whoami, sessions or completions)`,
         'unknown_command',
       );
   }
@@ -474,21 +517,28 @@ export function renderHelp(): string {
 
 Usage:
   ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>]
+  ${CLI_NAME} quote   --service <id> --calls <count> [--json]
   ${CLI_NAME} env     --service <id> [--file <path>]
   ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain]
   ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
+  ${CLI_NAME} release --lease <id> --secret <key>
+  ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key>
+  ${CLI_NAME} whoami [--secret <key>] [--json]
   ${CLI_NAME} sessions [--prune] [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
 Commands:
   acquire     Prepay a lease in keylease-core escrow and mint a session bearer token
+  quote       Quote the price of a call batch without signing
   env         Write the temporary session keys of an acquired lease into a local .env
   status      Inspect an on-chain lease, or verify a session token offline
   settle      Settle an expired/exhausted lease: pay the provider, refund the consumer
   revoke      End a lease early and refund its unused calls
   release     Release an expired lease to claim the consumer refund
+  use-call    Manually commit served calls on chain (gateway only)
+  whoami      Show resolved network, RPC, contract and stored sessions
   sessions    List locally stored leases or prune expired entries
   completions Print a bash, zsh or fish completion script
 
@@ -584,17 +634,20 @@ export async function run(
   baseIo: CliIo = consoleIo,
   deps: RunDeps = {},
 ): Promise<number> {
-  const json = hasJsonFlag(argv);
+  const { argv: commandArgv, quiet } = extractGlobalFlags(argv);
+  // `--quiet` only silences human-readable output; stderr and exit codes are untouched.
+  const io: CliIo = quiet ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
+  const json = hasJsonFlag(commandArgv);
 
   let invocation: Invocation;
   try {
-    if (isMetaInvocation(argv)) {
-      invocation = parseArgv(argv);
+    if (isMetaInvocation(commandArgv)) {
+      invocation = parseArgv(commandArgv);
     } else {
       const env = deps.environment ?? process.env;
       const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
       const defaults = resolveConfig({ env, file });
-      const parsed = parseArgv(argv, { defaultService: defaults.service });
+      const parsed = parseArgv(commandArgv, { defaultService: defaults.service });
       invocation = withResolvedNetwork(
         parsed,
         resolveConfig({ flags: invocationFlags(parsed), env, file }),
@@ -628,12 +681,16 @@ export async function run(
         return await settleCommand(invocation.args, io, deps.settle);
       case 'revoke':
         return await revokeCommand(invocation.args, io, deps.revoke);
+      case 'release':
+        return await releaseCommand(invocation.args, io, deps.release);
       case 'use-call':
         return await useCallCommand(invocation.args, io, deps['use-call']);
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
       case 'completions':
         return await completionsCommand(invocation.args, io);
+      case 'whoami':
+        return await whoamiCommand(invocation.args, io, deps.whoami);
     }
   } catch (error) {
     if (error instanceof CliError) {

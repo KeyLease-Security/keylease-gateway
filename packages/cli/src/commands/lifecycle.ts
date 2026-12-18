@@ -10,8 +10,13 @@
  * * `revoke` is consumer-authorised and returns the unused calls immediately.
  */
 import type { Keypair } from '@stellar/stellar-sdk';
-import { ContractCallError, SorobanClient, type LeaseState } from '../client/soroban.js';
-import { parseConsumerSecret, type TransactionArgs } from './lease.js';
+import {
+  ContractCallError,
+  LeaseNotFoundError,
+  SorobanClient,
+  type LeaseState,
+} from '../client/soroban.js';
+import { parseConsumerSecret, type NetworkArgs, type TransactionArgs } from './lease.js';
 import type { CliIo } from '../index.js';
 import { CliError } from '../errors.js';
 
@@ -38,6 +43,14 @@ export interface ReleaseArgs extends NetworkArgs {
   lease: string;
   secret: string;
   json: boolean;
+}
+
+export interface UseCallDeps {
+  createClient?: (args: UseCallArgs) => Pick<SorobanClient, 'useCalls'>;
+}
+
+export interface ReleaseDeps {
+  createClient?: (args: ReleaseArgs) => Pick<SorobanClient, 'release'>;
 }
 
 export interface SettleDeps {
@@ -179,6 +192,70 @@ export async function settleCommand(
   return runLifecycleBatch('settled', args, leaseIds, signer, io, (leaseId, signer) =>
     client.settle(leaseId, signer),
   );
+}
+
+export function describeUseCallError(error: unknown, leaseId: string): string | null {
+  if (error instanceof ContractCallError) {
+    switch (error.code) {
+      case 14:
+        return 'the signer is not the registered gateway for this contract (Unauthorized); pass the gateway account secret';
+      case 7:
+        return `lease ${leaseId} has expired; calls can no longer be committed`;
+      case 6:
+        return `lease ${leaseId} is no longer active (revoked or settled)`;
+      case 5:
+        return `lease ${leaseId} was not found on chain`;
+    }
+  }
+  const message =
+    error instanceof CliError || error instanceof ContractCallError
+      ? `${error.message} ${error instanceof ContractCallError ? error.detail : ''}`
+      : error instanceof Error
+        ? error.message
+        : String(error);
+  if (/unauthori[sz]ed|require_auth|not authorized|auth(?:entication)?[ _-]?fail/i.test(message)) {
+    return 'the signer is not the registered gateway for this contract; pass the gateway account secret';
+  }
+  return null;
+}
+
+/** `keylease use-call --lease <id> --count <n> --secret <gateway-key>` */
+export async function useCallCommand(
+  args: UseCallArgs,
+  io: CliIo,
+  deps: UseCallDeps = {},
+): Promise<number> {
+  const gateway: Keypair = parseConsumerSecret(args.secret);
+  const client = deps.createClient ? deps.createClient(args) : defaultClient(args);
+  let lease: LeaseState;
+  try {
+    lease = await client.useCalls(args.lease, args.count, gateway);
+  } catch (error) {
+    const guidance = describeUseCallError(error, args.lease);
+    if (guidance !== null) throw new Error(guidance);
+    throw error;
+  }
+  if (args.json) {
+    io.out(
+      JSON.stringify(
+        {
+          lease_id: lease.leaseId,
+          committed: args.count,
+          calls_used: lease.callsUsed,
+          calls_limit: lease.callsLimit,
+          remaining_calls: Math.max(0, lease.callsLimit - lease.callsUsed),
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+  io.out(`Committed ${args.count} call${args.count === 1 ? '' : 's'} on lease ${lease.leaseId}`);
+  io.out(`  service     : ${lease.service}`);
+  io.out(`  calls used  : ${lease.callsUsed}/${lease.callsLimit}`);
+  io.out(`  remaining   : ${Math.max(0, lease.callsLimit - lease.callsUsed)}`);
+  return 0;
 }
 
 /** `keylease revoke --lease <id>[,<id>...] --secret <key>` */

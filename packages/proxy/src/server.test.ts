@@ -8,8 +8,6 @@ import {
   buildProxyServer,
   buildUpstreamHeaders,
   copyResponseHeaders,
-  isCorsPreflight,
-  proxyClientErrorHandler,
   resolveUpstreamUrl,
   drainProxyServer,
 } from './server.js';

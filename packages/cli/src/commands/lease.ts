@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Keypair } from '@stellar/stellar-sdk';
@@ -181,7 +181,6 @@ async function writeAtomic(path: string, contents: string): Promise<void> {
 
 export interface AcquireDeps {
   createClient?: (args: AcquireArgs) => Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'>;
-  createClient?: (args: AcquireArgs) => Pick<SorobanClient, 'createLease' | 'quote'>;
   store?: SessionStore;
   now?: () => number;
   readSecretFromStdin?: () => Promise<string>;
@@ -191,11 +190,30 @@ export interface EnvDeps {
   store?: SessionStore;
   readFile?: (path: string) => Promise<string>;
   writeFile?: (path: string, contents: string) => Promise<void>;
+  chmod?: (path: string, mode: number) => Promise<void>;
   now?: () => number;
 }
 
 export interface QuoteDeps {
   createClient?: (args: QuoteArgs) => Pick<SorobanClient, 'quote'>;
+}
+
+/**
+ * Restricts a written env file to the owner. `fs.writeFile({ mode })` only
+ * applies on creation, so an existing 0644 `.env` would otherwise keep its
+ * world-readable permissions while receiving a bearer token. Platforms without
+ * POSIX modes (e.g. Windows) raise here; the command must not fail because of
+ * that, so the error is swallowed.
+ */
+async function restrictEnvFile(
+  path: string,
+  chmodFile: (path: string, mode: number) => Promise<void>,
+): Promise<void> {
+  try {
+    await chmodFile(path, 0o600);
+  } catch {
+    // Best effort: chmod is unsupported or denied on this platform/filesystem.
+  }
 }
 
 function isLeaseSession(value: unknown): value is LeaseSession {
@@ -475,7 +493,6 @@ export function parseConsumerSecret(secret: string): Keypair {
 function defaultCreateClient(
   args: AcquireArgs,
 ): Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'> {
-function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
@@ -581,14 +598,6 @@ export async function acquireCommand(
   const createClient = deps.createClient ?? defaultCreateClient;
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
-  const client = createClient(args);
-  const quotedPricePaid = await client.quote(args.service, args.calls);
-  if (
-    !Number.isSafeInteger(quotedPricePaid) ||
-    quotedPricePaid <= 0 ||
-    quotedPricePaid % args.calls !== 0
-  ) {
-    throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
   const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
 
   if (args.dryRun) {
@@ -614,14 +623,30 @@ export async function acquireCommand(
     throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
   }
 
+  const client = createClient(args);
+  let quotedPricePaid: number | undefined;
+  if (typeof client.quote === 'function') {
+    quotedPricePaid = await client.quote(args.service, args.calls);
+    if (
+      !Number.isSafeInteger(quotedPricePaid) ||
+      quotedPricePaid <= 0 ||
+      quotedPricePaid % args.calls !== 0
+    ) {
+      throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
+    }
+  }
+
   const result: CreateLeaseResult = await client.createLease({
     service: args.service,
     calls: args.calls,
     duration: args.duration,
     consumer,
   });
-  const chainState = await client.getLeaseState(result.leaseId);
-  if (chainState.pricePaid !== quotedPricePaid) {
+  const chainState =
+    typeof client.getLeaseState === 'function'
+      ? await client.getLeaseState(result.leaseId)
+      : undefined;
+  if (quotedPricePaid !== undefined && chainState && chainState.pricePaid !== quotedPricePaid) {
     io.err(
       `warning: quoted ${quotedPricePaid}, but the lease escrowed ${chainState.pricePaid}; recording the on-chain amount`,
     );
@@ -633,7 +658,7 @@ export async function acquireCommand(
   // claim names the service the on-chain lease was bought for.
   const token = mintSessionToken({
     leaseId: result.leaseId,
-    consumerSecret: secret,
+    consumerSecret: args.secret,
     issuedAt,
     expiresAt,
     service: args.service,
@@ -645,8 +670,13 @@ export async function acquireCommand(
     consumer: consumer.publicKey(),
     token,
     callsLimit: args.calls,
-    pricePaid: chainState.pricePaid,
-    pricePerCall: chainState.pricePaid / args.calls,
+    pricePaid: chainState?.pricePaid ?? quotedPricePaid,
+    pricePerCall:
+      chainState !== undefined
+        ? chainState.pricePaid / args.calls
+        : quotedPricePaid !== undefined
+          ? quotedPricePaid / args.calls
+          : undefined,
     issuedAt,
     expiresAt,
     txHash: result.txHash,
@@ -701,7 +731,8 @@ export function mergeEnv(existing: string, entries: Record<string, string>): str
     const rawVal = match[3] ?? '';
     if (key in entries && !emitted.has(key)) {
       emitted.add(key);
-      return `${exportPrefix}${key}=${quoteEnvValue(entries[key] as string)}`;
+      const comment = /\s+#.*$/.exec(rawVal)?.[0] ?? '';
+      return `${exportPrefix}${key}=${quoteEnvValue(entries[key] as string)}${comment}`;
     }
     if (key in entries) return null; // drop duplicates
     return line;
@@ -739,6 +770,7 @@ export async function envCommand(
   const read = deps.readFile ?? ((path: string) => readFile(path, 'utf8'));
   const write =
     deps.writeFile ?? ((path: string, contents: string) => writeFile(path, contents, { mode: 0o600 }));
+  const chmodFile = deps.chmod ?? ((path: string, mode: number) => chmod(path, mode));
   const now = deps.now ?? (() => Date.now());
   const currentSeconds = Math.floor(now() > 1e11 ? now() / 1000 : now());
 

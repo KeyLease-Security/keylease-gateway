@@ -353,7 +353,7 @@ describe('acquire populates the service claim', () => {
             return { leaseId: '42', txHash: 'tx-hash' };
           },
           async quote() {
-            return 0;
+            return 20_000;
           },
         }),
       },

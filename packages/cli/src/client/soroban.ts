@@ -419,6 +419,89 @@ export function mapContractError(code: number | null): ErrorMessage {
   }
 }
 
+/**
+ * Determines if an error is a transient RPC failure that should be retried.
+ * Retries on 429, 5xx and timeout errors; never retries contract errors.
+ */
+function isTransientError(error: unknown): boolean {
+  if (error instanceof Error) {
+    const message = error.message.toLowerCase();
+    if (message.includes('timeout') || message.includes('econnrefused') || message.includes('enotfound')) {
+      return true;
+    }
+  }
+  if (typeof error === 'object' && error !== null) {
+    const err = error as Record<string, unknown>;
+    const status = err.status as unknown;
+    if (typeof status === 'number' && (status === 429 || (status >= 500 && status < 600))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getRetryAfterSeconds(error: unknown): number | null {
+  if (typeof error === 'object' && error !== null) {
+    const err = error as Record<string, unknown>;
+    const retryAfter = err.retryAfter as unknown;
+    if (typeof retryAfter === 'number') return retryAfter;
+    if (typeof retryAfter === 'string') {
+      const seconds = Number(retryAfter);
+      if (Number.isFinite(seconds) && seconds > 0) return seconds;
+      try {
+        const date = new Date(retryAfter);
+        if (!Number.isNaN(date.getTime())) {
+          const delayMs = date.getTime() - Date.now();
+          if (delayMs > 0) return Math.ceil(delayMs / 1000);
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+  }
+  return null;
+}
+
+interface RetryConfig {
+  maxAttempts: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffMultiplier: number;
+}
+
+const DEFAULT_RETRY_CONFIG: RetryConfig = {
+  maxAttempts: 5,
+  initialDelayMs: 100,
+  maxDelayMs: 10_000,
+  backoffMultiplier: 2,
+};
+
+async function withRetry<T>(
+  operation: () => Promise<T>,
+  sleep: (ms: number) => Promise<void>,
+  config: Partial<RetryConfig> = {},
+): Promise<T> {
+  const finalConfig = { ...DEFAULT_RETRY_CONFIG, ...config };
+  let lastError: unknown;
+  for (let attempt = 0; attempt < finalConfig.maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isTransientError(error)) throw error;
+      if (attempt === finalConfig.maxAttempts - 1) throw error;
+      lastError = error;
+      let delayMs = finalConfig.initialDelayMs * Math.pow(finalConfig.backoffMultiplier, attempt);
+      delayMs = Math.min(delayMs, finalConfig.maxDelayMs);
+      const retryAfterSeconds = getRetryAfterSeconds(error);
+      if (retryAfterSeconds !== null) {
+        delayMs = Math.min(retryAfterSeconds * 1000, finalConfig.maxDelayMs);
+      }
+      await sleep(delayMs);
+    }
+  }
+  throw lastError ?? new SorobanError('retry exhausted');
+}
+
 export class SorobanClient {
   private readonly server: SorobanRpc;
   private readonly contractId: string;

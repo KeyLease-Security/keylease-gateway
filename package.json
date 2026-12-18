@@ -13,6 +13,7 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm build && pnpm -r typecheck",
     "lint": "eslint .",
+    "check:proxy-env-docs": "node scripts/check-proxy-env-docs.mjs",
     "commitlint": "commitlint --config commitlint.config.mjs",
     "test": "pnpm -r test && vitest run scripts",
     "benchmark": "pnpm --filter @keylease/proxy bench && node scripts/benchmark-report.mjs packages/proxy/benchmark-results.json packages/proxy/benchmark-baseline.json",

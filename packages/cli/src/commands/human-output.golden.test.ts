@@ -133,6 +133,7 @@ describe('human-readable command output', () => {
           },
           readFile: async () => '',
           writeFile: async () => {},
+          now: () => 1_700_000_000_000,
         },
       ),
     ).toBe(0);

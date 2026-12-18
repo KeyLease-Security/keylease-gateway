@@ -62,6 +62,9 @@ jobs:
       - name: Lint
         run: pnpm lint
 
+      - name: Check proxy environment documentation
+        run: pnpm check:proxy-env-docs
+
       - name: Build
         run: pnpm build
 
