@@ -668,14 +668,15 @@ without ever printing the seed. Stored sessions are listed with their expiry.
 ## Contract reference
 
 `contracts/keylease-core` is a Soroban contract (`soroban-sdk` 29, built for
-`wasm32v1-none`, ~15.9 KB wasm, enforced against a 20 KB CI budget).
+`wasm32v1-none`, 23,924-byte wasm for this candidate, subject to the 20 KB CI
+budget).
 
 ### Wasm Size Budget
 
 To keep deployment fees low and ensure execution fits safely within Soroban resource limits, CI enforces a hard budget on the compiled contract artifact (`target/wasm32v1-none/release/keylease_core.wasm`):
 
 - **Maximum Allowed Size**: 20 KB (20,480 bytes)
-- **Current Size**: ~15.9 KB (15,912 bytes)
+- **Current Size**: 23,924 bytes (~23.4 KiB), measured with Stellar CLI 28.1.0.
 - **Enforcement**: The `contract` job in `.github/workflows/ci.yml` measures the built `.wasm` after `stellar contract build` and fails the build if the size exceeds 20 KB.
 - **Explicit Override**: For exceptional additions that justify exceeding the budget, applying the `wasm-size-override` label to the pull request with a documented explanation bypasses the size check.
 
@@ -697,6 +698,7 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | `settle(lease_id)` | – (permissionless) | After expiry/exhaustion: pays provider, refunds consumer |
 | `upgrade(new_wasm_hash)` | admin | Replace the contract wasm in place (same address, same storage); emits `contract_updated`. See [Upgrades](#upgrades) |
 | `get_lease(id)` · `get_service(id)` · `get_config()` · `remaining_calls(id)` | – | Views used by the CLI and proxy |
+| `list_services(start, limit)` | – | One page of service ids in registration order; pages are bounded to 50 entries |
 | `get_consumer_leases(consumer, start, limit)` | – | One page (`Vec<u64>`) of the lease ids `consumer` created, oldest first. See [Consumer lease index](#consumer-lease-index) |
 | `version()` | – | Contract ABI version as a `String`, equal to the crate version in `Cargo.toml`; callable before `init` |
 
@@ -780,7 +782,8 @@ upgrade:
    `contract_updated` event show what you expect.
 
 Storage: `Config` and the pending admin (`PendingAdmin`, set by
-`propose_admin`) in instance storage; `Service(String)`, `Lease(u64)`,
+`propose_admin`) in instance storage; `Service(String)`, `ServiceList`,
+`ServiceId(u32)`, `ServicePosition(String)`, `Lease(u64)`,
 `ConsumerLeases(Address)` and `ConsumerLease(Address, u32)` as
 persistent entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
 The bump happens on writes (`register_service`, `create_lease`, `use_call`, …)
@@ -788,33 +791,18 @@ and on reads: `load_config`, `load_service` and `load_lease` extend the entry
 when its TTL falls below `MIN_TTL`, so a lease that is only ever simulated or
 read stays alive. `extend_ttl` is a no-op above the threshold, so the hot read
 path costs one storage access and no write.
-Events: `init`, `gateway`, `admin_proposed`, `admin_changed`,
-`service_registered`, `lease_created`, `calls_committed`, `lease_revoked`,
-`lease_settled`, `contract_updated`.
-`service_registered`, `lease_created`, `lease_extended`, `calls_committed`,
-`lease_revoked`, `lease_settled`. `lease_extended` keeps the
-`(lease_extended, consumer, lease_id)` topics and publishes
-`(extra_calls, extra_duration, amount)` so indexers can price the top-up without
-a second read.
+For the complete current layout and compatibility rules, see the
+[contract storage reference](./docs/contract-storage.md). For exact event
+topics and payload shapes, see the [contract event schema](./docs/contract-events.md).
 
-### Event catalogue
-
-All contract events are emitted through centralized helpers with `SCHEMA_VERSION = 1` as the first field of the data payload:
-
-| Event | Topics | Data Payload | Description |
-| --- | --- | --- | --- |
-| `init` | `[init, admin]` | `(1u32, timestamp)` | Contract initialized |
-| `gateway` | `[gateway, new_gateway]` | `(1u32, timestamp)` | Gateway account rotated |
-| `admin_proposed` | `[admin_proposed, current_admin, pending_admin]` | `(1u32, timestamp)` | Admin nomination proposed |
-| `admin_changed` | `[admin_changed, old_admin, new_admin]` | `(1u32, timestamp)` | Admin nomination accepted |
-| `service_registered` | `[service_registered, provider]` | `(1u32, service_id, price_per_call)` | Service registered or re-priced |
-| `lease_created` | `[lease_created, consumer, lease_id]` | `(1u32, service_id, calls_limit, price_paid)` | New lease created and escrow funded |
-| `calls_committed` | `[calls_committed, consumer, lease_id]` | `(1u32, calls_used, remaining)` | Calls committed by gateway |
-| `lease_revoked` | `[lease_revoked, consumer, lease_id]` | `(1u32, refund_amount)` | Lease revoked early by consumer |
-| `lease_settled` | `[lease_settled, provider, lease_id]` | `(1u32, provider_payout, consumer_refund)` | Escrow settled after expiry/exhaustion |
-
-Escrow invariant: the contract only ever pays out `price_paid` once per lease,
-split as `used/total` to the provider and `(total-used)/total` to the consumer.
+**Migration note (0.3.0 → 0.4.0).** 0.4.0 adds `list_services`, the
+append-only `ServiceList`/`ServiceId`/`ServicePosition` index keys, and error
+variants for invalid service ids, admin/gateway equality, and the pause switch.
+Existing `DataKey` variants and stored structs are unchanged. The old wasm did
+not maintain a service index, and Soroban storage cannot enumerate its existing
+`Service(String)` entries; therefore `list_services` on an upgraded instance
+includes services registered or re-registered after the upgrade only. A fresh
+deployment indexes all registrations.
 
 ### Emergency pause
 
@@ -850,10 +838,11 @@ appended, so the table below is stable across additive releases:
 | 9 | `AlreadySettled` | Escrow already paid out |
 | 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation |
 | 14 | `Unauthorized` | Caller does not own the service it tried to change (`register_service`, `set_service_active`), or no admin handover is pending |
-| 9 | `AlreadySettled` | Escrow already paid out; also rejects `extend_lease` |
-| 10–13 | `InvalidCalls`, `InvalidDuration`, `InvalidPrice`, `InvalidAmount` | Argument validation; `extend_lease` uses 10 when both extension arguments are zero or `calls_limit` would overflow, 11 when expiry would overflow and 13 when the top-up price would overflow |
 | 15 | `InvalidConsumer` | `create_lease` consumer is the contract's own address |
-| 16 | `SameAdminAndGateway` | `init` rejects identical admin and gateway addresses |
+| 16 | `BatchTooLarge` | `settle_many` contains more than 50 lease ids |
+| 17 | `InvalidService` | Service id is empty, longer than 64 bytes, or contains unsupported characters |
+| 18 | `SameAdminAndGateway` | `init` rejects identical admin and gateway addresses |
+| 19 | `Paused` | `create_lease` was called while the contract is paused |
 
 `extend_lease` reuses the existing typed errors rather than adding a variant:
 code 5 for an unknown lease, 6 for an inactive lease, 7 for an expired lease and
@@ -1002,6 +991,9 @@ keylease-gateway/
 │   └── proxy/                         # @keylease/proxy
 │       └── src/{index,server,verifier,quota,cache}.ts
 ├── docs/
+│   ├── contract-storage.md            # Soroban storage layout and upgrade compatibility
+│   ├── contract-events.md             # contract event topics and payload schema
+│   ├── security.md                    # local session credentials and image scan exceptions
 │   ├── runbook.md                     # operator runbook: startup, 5xx, quota, rotation
 │   └── mainnet-readiness.md           # mainnet gates, solvency checks, drill, sign-off
 ├── deployments.json                   # testnet contract ids + tx hashes

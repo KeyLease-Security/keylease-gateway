@@ -387,6 +387,12 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --manifest-path contracts/keylease-core/Cargo.toml --all-targets -- -D warnings
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+          version: 0.9.100
+
       # soroban-sdk 29 requires stellar-cli to produce a deployable wasm
       - name: Install stellar-cli
         run: |
@@ -397,7 +403,10 @@ jobs:
           stellar --version
 
       - name: Contract unit tests
-        run: cargo test --manifest-path contracts/keylease-core/Cargo.toml
+        working-directory: contracts/keylease-core
+        run: |
+          cargo nextest run --profile ci
+          cargo test --doc
 
       - name: Build contract wasm
         run: cd contracts/keylease-core && stellar contract build

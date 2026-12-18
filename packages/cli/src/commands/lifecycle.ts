@@ -10,7 +10,12 @@
  * * `revoke` is consumer-authorised and returns the unused calls immediately.
  */
 import type { Keypair } from '@stellar/stellar-sdk';
-import { ContractCallError, SorobanClient, type LeaseState } from '../client/soroban.js';
+import {
+  ContractCallError,
+  LeaseNotFoundError,
+  SorobanClient,
+  type LeaseState,
+} from '../client/soroban.js';
 import { parseConsumerSecret, type TransactionArgs } from './lease.js';
 import type { CliIo } from '../index.js';
 import { CliError } from '../errors.js';
@@ -27,14 +32,14 @@ export interface RevokeArgs extends TransactionArgs {
   json: boolean;
 }
 
-export interface UseCallArgs extends NetworkArgs {
+export interface UseCallArgs extends TransactionArgs {
   lease: string;
   count: number;
   secret: string;
   json: boolean;
 }
 
-export interface ReleaseArgs extends NetworkArgs {
+export interface ReleaseArgs extends TransactionArgs {
   lease: string;
   secret: string;
   json: boolean;
@@ -48,6 +53,14 @@ export interface SettleDeps {
 export interface RevokeDeps {
   createClient?: (args: RevokeArgs) => Pick<SorobanClient, 'revoke'>;
   readSecretFromStdin?: () => Promise<string>;
+}
+
+export interface UseCallDeps {
+  createClient?: (args: UseCallArgs) => Pick<SorobanClient, 'useCalls'>;
+}
+
+export interface ReleaseDeps {
+  createClient?: (args: ReleaseArgs) => Pick<SorobanClient, 'release'>;
 }
 
 function defaultClient(args: TransactionArgs): SorobanClient {
@@ -193,6 +206,56 @@ export async function revokeCommand(
   return runLifecycleBatch('revoked', args, leaseIds, signer, io, (leaseId, signer) =>
     client.revoke(leaseId, signer),
   );
+}
+
+/** `keylease use-call --lease <id> --count <n> --secret <gateway-key>` */
+export async function useCallCommand(
+  args: UseCallArgs,
+  io: CliIo,
+  deps: UseCallDeps = {},
+): Promise<number> {
+  const signer = parseConsumerSecret(args.secret);
+  const client = deps.createClient ? deps.createClient(args) : defaultClient(args);
+  try {
+    const lease = await client.useCalls(args.lease, args.count, signer);
+    if (args.json) {
+      io.out(
+        JSON.stringify(
+          {
+            lease_id: lease.leaseId,
+            committed: args.count,
+            calls_used: lease.callsUsed,
+            calls_limit: lease.callsLimit,
+            remaining_calls: Math.max(0, lease.callsLimit - lease.callsUsed),
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    }
+    io.out(`Lease ${lease.leaseId} calls committed`);
+    io.out(`  calls used  : ${lease.callsUsed}/${lease.callsLimit}`);
+    io.out(`  remaining   : ${Math.max(0, lease.callsLimit - lease.callsUsed)}`);
+    return 0;
+  } catch (error) {
+    if (error instanceof ContractCallError && error.code === 7) {
+      throw new CliError(`lease ${args.lease} has expired`, 'lease_expired');
+    }
+    if (
+      (error instanceof ContractCallError && error.code === 14) ||
+      (error instanceof Error &&
+        /require_auth|auth failed/i.test(
+          error instanceof ContractCallError ? error.detail : error.message,
+        ))
+    ) {
+      throw new CliError(
+        'signer is not the registered gateway; use the gateway account authorized by keylease-core',
+        'auth_failure',
+      );
+    }
+    throw error;
+  }
 }
 
 /** `keylease release --lease <id> --secret <key>` */

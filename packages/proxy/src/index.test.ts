@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
-  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_INCOMING_REQUEST_TIMEOUT_MS,
   MAX_CACHE_TTL_MS,
   MAX_QUOTA_BATCH,
   MAX_QUOTA_FLUSH_MS,
   ProxyConfigError,
   resolveConfig,
+  startProxy,
 } from './index.js';
 
 const base = { KEYLEASE_UPSTREAM_URL: 'https://api.example.com' } as const;
@@ -67,7 +68,7 @@ describe('resolveConfig inbound timeouts', () => {
   it('defaults keep-alive and request timeouts', () => {
     const config = resolveConfig(base);
     expect(config.keepAliveTimeoutMs).toBe(DEFAULT_KEEP_ALIVE_TIMEOUT_MS);
-    expect(config.requestTimeoutMs).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
+    expect(config.incomingRequestTimeoutMs).toBe(DEFAULT_INCOMING_REQUEST_TIMEOUT_MS);
   });
 
   it('parses positive timeout values', () => {
@@ -77,7 +78,7 @@ describe('resolveConfig inbound timeouts', () => {
       KEYLEASE_REQUEST_TIMEOUT_MS: '2500',
     });
     expect(config.keepAliveTimeoutMs).toBe(15_000);
-    expect(config.requestTimeoutMs).toBe(2_500);
+    expect(config.incomingRequestTimeoutMs).toBe(2_500);
   });
 
   it('rejects zero, negative and non-numeric timeouts', () => {
@@ -100,6 +101,23 @@ describe('resolveConfig CORS allowlists', () => {
     expect(cors.allowedMethods).toContain('OPTIONS');
     expect(cors.allowCredentials).toBe(false);
     expect(cors.maxAgeSeconds).toBe(600);
+  });
+
+  describe('startProxy', () => {
+    it('starts on an ephemeral port with resolved configuration and closes cleanly', async () => {
+      const proxy = await startProxy({
+        KEYLEASE_UPSTREAM_URL: 'http://127.0.0.1:1',
+        KEYLEASE_CONTRACT_ID: 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC',
+        HOST: '127.0.0.1',
+        PORT: '0',
+      });
+      try {
+        expect(proxy.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        expect(proxy.verifier).toBeDefined();
+      } finally {
+        await proxy.close();
+      }
+    });
   });
 
   it('normalises explicit origins and lowercases header names', () => {

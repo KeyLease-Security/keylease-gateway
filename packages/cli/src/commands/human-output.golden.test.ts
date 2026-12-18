@@ -127,12 +127,13 @@ describe('human-readable command output', () => {
         io,
         {
           store: {
-            load: async () => ({ [session.service]: session }),
+            load: async () => ({ [session.service]: [session] }),
             save: async () => {},
             saveAll: async () => {},
           },
           readFile: async () => '',
           writeFile: async () => {},
+          now: () => 1_700_000_000_000,
         },
       ),
     ).toBe(0);

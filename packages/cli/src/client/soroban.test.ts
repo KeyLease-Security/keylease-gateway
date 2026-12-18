@@ -153,9 +153,7 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           if (attempts < 3) {
-            const error = new Error('429 Too Many Requests');
-            (error as any).status = 429;
-            throw error;
+            throw Object.assign(new Error('429 Too Many Requests'), { status: 429 });
           }
           return {
             _parsed: true,
@@ -187,14 +185,10 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           if (attempts === 1) {
-            const error = new Error('500 Internal Server Error');
-            (error as any).status = 500;
-            throw error;
+            throw Object.assign(new Error('500 Internal Server Error'), { status: 500 });
           }
           if (attempts === 2) {
-            const error = new Error('503 Service Unavailable');
-            (error as any).status = 503;
-            throw error;
+            throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
           }
           return {
             _parsed: true,
@@ -283,9 +277,7 @@ describe('getLeaseState', () => {
       const server = {
         simulateTransaction: async () => {
           attempts += 1;
-          const error = new Error('400 Bad Request');
-          (error as any).status = 400;
-          throw error;
+          throw Object.assign(new Error('400 Bad Request'), { status: 400 });
         },
       } as unknown as SorobanRpc;
 
@@ -307,10 +299,10 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           if (attempts < 2) {
-            const error = new Error('429 Too Many Requests');
-            (error as any).status = 429;
-            (error as any).retryAfter = 2;
-            throw error;
+            throw Object.assign(new Error('429 Too Many Requests'), {
+              status: 429,
+              retryAfter: 2,
+            });
           }
           return {
             _parsed: true,
@@ -347,9 +339,7 @@ describe('getLeaseState', () => {
         simulateTransaction: async () => {
           attempts += 1;
           if (attempts < 8) {
-            const error = new Error('503 Service Unavailable');
-            (error as any).status = 503;
-            throw error;
+            throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
           }
           return {
             _parsed: true,
@@ -386,9 +376,7 @@ describe('getLeaseState', () => {
     it('exhausts retries and throws last error', async () => {
       const server = {
         simulateTransaction: async () => {
-          const error = new Error('503 Service Unavailable');
-          (error as any).status = 503;
-          throw error;
+          throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
         },
       } as unknown as SorobanRpc;
 
@@ -445,6 +433,8 @@ describe('transaction envelope options', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
 describe('mapContractError', () => {
   it('maps error code 1 (AlreadyInitialized)', () => {
     const msg = mapContractError(1);
@@ -528,6 +518,36 @@ describe('mapContractError', () => {
     const msg = mapContractError(14);
     expect(msg.message).toContain('not authorized');
     expect(msg.nextStep).toContain('permission');
+  });
+
+  it('maps error code 15 (InvalidConsumer)', () => {
+    const msg = mapContractError(15);
+    expect(msg.message).toContain('cannot be the contract itself');
+    expect(msg.nextStep).toContain('Stellar account');
+  });
+
+  it('maps error code 16 (BatchTooLarge)', () => {
+    const msg = mapContractError(16);
+    expect(msg.message).toContain('too large');
+    expect(msg.nextStep).toContain('50 leases');
+  });
+
+  it('maps error code 17 (InvalidService)', () => {
+    const msg = mapContractError(17);
+    expect(msg.message).toContain('identifier is invalid');
+    expect(msg.nextStep).toContain('ASCII');
+  });
+
+  it('maps error code 18 (SameAdminAndGateway)', () => {
+    const msg = mapContractError(18);
+    expect(msg.message).toContain('must be different');
+    expect(msg.nextStep).toContain('distinct');
+  });
+
+  it('maps error code 19 (Paused)', () => {
+    const msg = mapContractError(19);
+    expect(msg.message).toContain('paused');
+    expect(msg.nextStep).toContain('resume');
   });
 
   it('maps unknown error codes gracefully', () => {

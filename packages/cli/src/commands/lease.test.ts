@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Keypair } from '@stellar/stellar-sdk';
@@ -11,8 +11,10 @@ import {
   formatTokenAmount,
   mergeEnv,
   parseConsumerSecret,
+  quoteCommand,
   selectLease,
   quoteEnvValue,
+  resolveConsumerSecret,
   SessionStoreError,
   type LeaseSession,
 } from './lease.js';
@@ -207,7 +209,6 @@ describe('acquireCommand', () => {
         store,
         createClient: () => ({
           quote: async () => 7_000,
-          quote: async () => 0,
           createLease: async (params) => {
             calls.push({
               service: params.service,
@@ -284,7 +285,20 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 10_000,
           createLease: async () => ({ leaseId: 'lease-new', txHash: null }),
+          getLeaseState: async () => ({
+            leaseId: 'lease-new',
+            service: 'weather-api',
+            provider: 'GPROVIDER',
+            consumer: consumer.publicKey(),
+            callsLimit: 10,
+            callsUsed: 0,
+            expiresAt: NOW + 600,
+            active: true,
+            settled: false,
+            pricePaid: 10_000,
+          }),
         }),
       },
     );
@@ -327,7 +341,20 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store,
         createClient: () => ({
+          quote: async () => 15_000,
           createLease: async () => ({ leaseId: 'lease-1', txHash: 'new-hash' }),
+          getLeaseState: async () => ({
+            leaseId: 'lease-1',
+            service: 'weather-api',
+            provider: 'GPROVIDER',
+            consumer: consumer.publicKey(),
+            callsLimit: 15,
+            callsUsed: 0,
+            expiresAt: NOW + 600,
+            active: true,
+            settled: false,
+            pricePaid: 15_000,
+          }),
         }),
       },
     );
@@ -357,7 +384,6 @@ describe('acquireCommand', () => {
         store: memoryStore(),
         createClient: () => ({
           quote: async () => 2_000,
-          quote: async () => 0,
           createLease: async () => ({ leaseId: 'lease-json', txHash: 'beef' }),
           getLeaseState: async () => ({
             leaseId: 'lease-json',
@@ -419,8 +445,8 @@ describe('acquireCommand', () => {
     );
 
     expect(sequence).toEqual(['quote', 'create']);
-    expect(store.sessions['weather-api']?.pricePaid).toBe(4_000);
-    expect(store.sessions['weather-api']?.pricePerCall).toBe(2_000);
+    expect(store.sessions['weather-api']?.[0]?.pricePaid).toBe(4_000);
+    expect(store.sessions['weather-api']?.[0]?.pricePerCall).toBe(2_000);
     expect(err.join('\n')).toContain('quoted 2000, but the lease escrowed 4000');
   });
 
@@ -468,7 +494,7 @@ describe('acquireCommand', () => {
         createClient: () => ({
           quote: async (service, calls) => {
             quoted.push({ service, calls });
-            return 42;
+            return 40;
           },
           createLease: async () => {
             throw new Error('createLease must not run on a dry run');
@@ -484,7 +510,7 @@ describe('acquireCommand', () => {
     expect(text).toContain('Dry run');
     expect(text).toContain('calls      : 5');
     expect(text).toContain('duration   : 300s');
-    expect(text).toContain('price      : 42');
+    expect(text).toContain('price      : 40');
     expect(text).toContain(new Date((NOW + 300) * 1000).toISOString());
   });
 
@@ -504,7 +530,7 @@ describe('acquireCommand', () => {
         now: () => NOW_MS,
         store: memoryStore(),
         createClient: () => ({
-          quote: async () => 7,
+          quote: async () => 14,
           createLease: async () => {
             throw new Error('createLease must not run on a dry run');
           },
@@ -518,7 +544,7 @@ describe('acquireCommand', () => {
       service: 'weather-api',
       calls: 2,
       duration: 60,
-      price: 7,
+      price: 14,
       expires_at: NOW + 60,
       consumer: consumer.publicKey(),
     });
@@ -942,12 +968,12 @@ describe('envCommand', () => {
   it('tightens an existing 0644 .env to 0600 on write', async () => {
     const target = join(dir, '.env');
     const { io } = captureIo();
-    const store = memoryStore({ 'weather-api': session() });
+    const store = memoryStore({ 'weather-api': [session()] });
     await writeFile(target, 'EXISTING=value\n', { mode: 0o644 });
     const { chmod } = await import('node:fs/promises');
     await chmod(target, 0o644);
 
-    expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store })).toBe(0);
+    expect(await envCommand({ service: 'weather-api', file: target, json: false }, io, { store, now: () => NOW_MS })).toBe(0);
 
     const mode = (await stat(target)).mode & 0o777;
     expect(mode).toBe(0o600);
@@ -956,13 +982,14 @@ describe('envCommand', () => {
   it('does not fail the command when chmod is unsupported', async () => {
     const target = join(dir, '.env');
     const { io } = captureIo();
-    const store = memoryStore({ 'weather-api': session() });
+    const store = memoryStore({ 'weather-api': [session()] });
 
     const code = await envCommand(
       { service: 'weather-api', file: target, json: false },
       io,
       {
         store,
+        now: () => NOW_MS,
         chmod: async () => {
           throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
         },
@@ -1040,8 +1067,8 @@ describe('fileSessionStore', () => {
     });
 
     const reloaded = await fileSessionStore(dir).load();
-    expect(reloaded['weather-api']?.leaseId).toBe('lease-1');
-    expect(reloaded['weather-api']?.pricePaid).toBe(12_000);
+    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-1');
+    expect(reloaded['weather-api']?.[0]?.pricePaid).toBe(12_000);
   });
 
   it('continues to load legacy sessions without cost fields', async () => {
@@ -1064,11 +1091,9 @@ describe('fileSessionStore', () => {
       }),
     );
 
-    await expect(fileSessionStore(dir).load()).resolves.toMatchObject({
-      'weather-api': { leaseId: 'lease-old' },
-    });
+    const reloaded = await fileSessionStore(dir).load();
     expect(reloaded['weather-api']).toHaveLength(1);
-    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-1');
+    expect(reloaded['weather-api']?.[0]?.leaseId).toBe('lease-old');
   });
 
   it('migrates v1 format (single session) to v2 format (array)', async () => {

@@ -21,15 +21,19 @@ function captureIo(): { io: CliIo; out: string[]; err: string[] } {
   };
 }
 
-function memoryStore(initial: Record<string, LeaseSession> = {}) {
-  const sessions: Record<string, LeaseSession> = { ...initial };
+function memoryStore(initial: Record<string, LeaseSession[]> = {}) {
+  const sessions: Record<string, LeaseSession[]> = { ...initial };
   return {
     sessions,
     load: async () => sessions,
     save: async (session: LeaseSession) => {
-      sessions[session.service] = session;
+      const current = sessions[session.service] ?? [];
+      const index = current.findIndex((entry) => entry.leaseId === session.leaseId);
+      if (index === -1) current.push(session);
+      else current[index] = session;
+      sessions[session.service] = current;
     },
-    saveAll: async (next: Record<string, LeaseSession>) => {
+    saveAll: async (next: Record<string, LeaseSession[]>) => {
       for (const service of Object.keys(sessions)) delete sessions[service];
       Object.assign(sessions, next);
     },
@@ -264,12 +268,9 @@ describe('parseArgv', () => {
     expect((withSecret as { args: AcquireArgs }).args.secret).toBe(SECRET);
   });
 
-  it('requires --secret unless --dry-run is set', () => {
-    const error = expectCliError(
-      () => parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1']),
-      'missing_option',
-    );
-    expect(error.message).toContain('--dry-run');
+  it('allows acquire to prompt for an omitted secret', () => {
+    const invocation = parseArgv(['acquire', '--service', 'x', '--calls', '1', '--duration', '1']);
+    expect((invocation as { args: AcquireArgs }).args.secret).toBeUndefined();
   });
 
   it('requires --service, --calls, --duration and --secret for acquire', () => {
@@ -676,7 +677,7 @@ describe('run', () => {
     expect(response).toEqual({
       error: {
         code: 'missing_option',
-        message: expect.stringContaining('--duration'),
+        message:         expect.stringContaining('--calls'),
         hint: expect.stringContaining('keylease help'),
       },
     });
@@ -769,7 +770,6 @@ describe('run', () => {
           store,
           createClient: () => ({
             quote: async () => 5_000,
-            quote: async () => 10,
             createLease: async (params) => {
               seen.push(params);
               return { leaseId: 'lease-abc', txHash: 'deadbeef' };
@@ -794,7 +794,7 @@ describe('run', () => {
     expect(code).toBe(0);
     expect(err).toEqual([]);
     expect(store.sessions['weather-api']).toBeDefined();
-    const session = store.sessions['weather-api'] as LeaseSession;
+    const session = store.sessions['weather-api']?.[0] as LeaseSession;
     expect(session.leaseId).toBe('lease-abc');
     expect(session.token.startsWith('kls1.')).toBe(true);
     expect(out.join('\n')).toContain('Authorization: Bearer kls1.');
@@ -810,7 +810,6 @@ describe('run', () => {
         acquire: {
           createClient: () => ({
             quote: async () => 1_000,
-            quote: async () => 10,
             createLease: async () => {
               throw new Error('rpc exploded');
             },
@@ -877,7 +876,20 @@ describe('run', () => {
           now: () => NOW_MS,
           store,
           createClient: () => ({
+            quote: async () => 2_000,
             createLease: async () => ({ leaseId: 'lease-quiet', txHash: null }),
+            getLeaseState: async () => ({
+              leaseId: 'lease-quiet',
+              service: 'quiet-api',
+              provider: 'GPROVIDER',
+              consumer: Keypair.fromSecret(SECRET).publicKey(),
+              callsLimit: 2,
+              callsUsed: 0,
+              expiresAt: NOW + 60,
+              active: true,
+              settled: false,
+              pricePaid: 2_000,
+            }),
           }),
         },
       },
@@ -886,7 +898,7 @@ describe('run', () => {
     expect(code).toBe(0);
     expect(out).toEqual([]);
     expect(err).toEqual([]);
-    expect(store.sessions['quiet-api']?.leaseId).toBe('lease-quiet');
+    expect(store.sessions['quiet-api']?.[0]?.leaseId).toBe('lease-quiet');
   });
 
   it('keeps stderr and exit codes with --quiet', async () => {
@@ -908,6 +920,7 @@ describe('run', () => {
         {
           acquire: {
             createClient: () => ({
+              quote: async () => 1_000,
               createLease: async () => {
                 throw new Error('rpc exploded');
               },
@@ -930,7 +943,7 @@ describe('run', () => {
   it('dispatches sessions to the command with injected dependencies', async () => {
     const now = Math.floor(NOW_MS / 1000);
     const store = memoryStore({
-      'weather-api': {
+      'weather-api': [{
         service: 'weather-api',
         leaseId: 'lease-abc',
         consumer: 'GCONSUMER',
@@ -940,7 +953,7 @@ describe('run', () => {
         expiresAt: now + 60,
         txHash: null,
         network: 'testnet',
-      },
+      }],
     });
     const { io, out } = captureIo();
 

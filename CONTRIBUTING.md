@@ -23,8 +23,13 @@ pnpm test:e2e       # scripted end-to-end flow: proxy + simulated soroban networ
 typos --config _typos.toml
 
 # contract (needs Rust + stellar-cli)
-pnpm contract:test  # cargo test (40 tests)
+pnpm contract:test  # contract unit tests
 pnpm contract:build # stellar contract build -> wasm32v1-none
+
+# CI-style contract test output (cargo-nextest is optional for local contributors)
+cd contracts/keylease-core
+cargo nextest run --profile ci
+cargo test --doc
 ```
 
 > `pnpm typecheck` builds first because `@keylease/proxy` type-checks against
@@ -126,6 +131,11 @@ pnpm typecheck
 pnpm test
 pnpm contract:test
 pnpm contract:build
+
+# CI's parallel contract runner plus the doctests not run by nextest.
+cd contracts/keylease-core
+cargo nextest run --profile ci
+cargo test --doc
 ```
 
 ```text
@@ -227,6 +237,35 @@ packages/proxy/src
   JSON body `{ error, message }`.
 - **Imports**: ESM with explicit `.js` extensions, `import type` for
   type-only imports (enforced by eslint).
+
+## Contract change checklist
+
+Contract changes have storage, ABI and event compatibility requirements beyond
+ordinary package changes. Before requesting review:
+
+- **Storage keys:** preserve existing `DataKey` variant names, order and
+  meaning. Add new variants at the end; never reuse a removed key for different
+  data.
+- **Stored structs:** preserve existing `Config`, `Service` and `Lease` field
+  names, order and types. Treat additions as potentially incompatible until
+  tests prove old serialized values remain readable. Write and test an explicit
+  migration when compatibility is not automatic.
+- **ABI version:** bump `contracts/keylease-core/Cargo.toml` for each contract
+  change: patch for internal fixes, minor for additive entry points, views,
+  errors or events, and major for breaking entry point, argument or storage
+  changes.
+- **Errors and events:** add assertions for each new error variant and each new
+  or changed event's exact topics and payload. The current
+  [storage layout](./docs/contract-storage.md) and
+  [event schema](./docs/contract-events.md) are the reference docs.
+- **Upgrade rehearsal:** build and test using the pinned toolchain; start a
+  local standalone Soroban network, deploy the previous wasm, seed representative
+  config/service/lease state, install and invoke the candidate upgrade as the
+  admin, then verify the address, state, escrow, version and upgrade event.
+  Exercise a new lease through `use_call` and settlement or revocation after
+  upgrade. A testnet rehearsal is required before release.
+- **Safety:** preserve authorization checks and outstanding-lease settlement;
+  document any fresh-deploy requirement or migration/rollback plan in the PR.
 
 ## Commit messages and PR titles
 

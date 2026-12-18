@@ -104,12 +104,7 @@ async function checkTokenOnChain(
     }
     const detail =
       error instanceof TokenVerificationError ? error.message : String(error);
-    const checks: TokenChainChecks = {
-      signature: { passed: false, detail: redactToken(detail) },
-      expiry: { passed: false, detail: 'cannot evaluate an invalid token' },
-      ...failedChainChecks('not checked because the token could not be parsed'),
-    };
-    renderTokenChecks(null, checks, null, io, args.json);
+    io.err(`session token check failed for ${redactToken(args.token ?? '')}: ${redactToken(detail)}`);
     return 1;
   }
 
@@ -196,10 +191,34 @@ async function checkTokenOnChain(
   return Object.values(checks).every((check) => check.passed) ? 0 : 1;
 }
 
-function renderState(state: LeaseState, io: CliIo, json: boolean): void {
-  const pricePerCall = state.pricePaid / state.callsLimit;
+function renderState(
+  state: LeaseState,
+  io: CliIo,
+  json: boolean,
+  networkName: string | undefined,
+  contractId: string | undefined,
+  now: number,
+): void {
+  const pricePerCall = state.callsLimit === 0 ? 0 : state.pricePaid / state.callsLimit;
+  const expired = state.expiresAt <= Math.floor(now / 1000);
+  const remainingCalls =
+    state.active && !state.settled && !expired
+      ? Math.max(0, state.callsLimit - state.callsUsed)
+      : 0;
   if (json) {
-    io.out(JSON.stringify({ ...state, pricePerCall }, null, 2));
+    io.out(
+      JSON.stringify(
+        {
+          ...state,
+          pricePerCall,
+          remainingCalls,
+          ...(networkName === undefined ? {} : { network: networkName }),
+          ...(contractId === undefined ? {} : { contract_id: contractId }),
+        },
+        null,
+        2,
+      ),
+    );
     return;
   }
   io.out(`Lease ${state.leaseId}`);
@@ -262,13 +281,17 @@ export async function statusCommand(
   }
 
   const createClient = deps.createClient ?? defaultCreateClient;
-  const state = await createClient(args).getLeaseState(args.lease);
+  const state = await (
+    deps.leaseStateProvider ?? createClient(args)
+  ).getLeaseState(args.lease);
   
   // Resolve network name and truncated contract id
-  const networkName = deps.networkName ?? args.network ?? 'testnet';
-  const contractId = deps.contractId ?? args.contract;
-  const contractIdTruncated = contractId ? `${contractId.slice(0, 8)}...${contractId.slice(-8)}` : undefined;
+  const networkName = Object.hasOwn(deps, 'networkName')
+    ? deps.networkName
+    : (args.network ?? 'testnet');
+  const contractId = Object.hasOwn(deps, 'contractId') ? deps.contractId : args.contract;
+  const contractIdTruncated = contractId ? `${contractId.slice(0, 8)}...${contractId.slice(-9)}` : undefined;
   
-  renderState(state, io, args.json, networkName, contractIdTruncated);
+  renderState(state, io, args.json, networkName, contractIdTruncated, now());
   return 0;
 }

@@ -7,7 +7,7 @@ use crate::{
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, String, Vec as SVec,
+    Address, Env, String,
 };
 
 struct Harness {
@@ -92,6 +92,20 @@ fn init_is_one_time_and_exposes_config() {
         .try_init(&h.admin, &h.token, &h.gateway)
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::AlreadyInitialized);
+}
+
+#[test]
+fn init_rejects_identical_admin_and_gateway() {
+    let env = Env::default();
+    let address = Address::generate(&env);
+    let token = env
+        .register_stellar_asset_contract_v2(address.clone())
+        .address();
+    let contract_id = env.register(KeyleaseCore, ());
+    let client = KeyleaseCoreClient::new(&env, &contract_id);
+
+    let err = client.try_init(&address, &token, &address).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
 }
 
 #[test]
@@ -205,7 +219,10 @@ fn register_service_validates_service_id_length_and_charset() {
     // Valid: 1 char
     let single = String::from_str(&h.env, "a");
     assert_eq!(single.len(), MIN_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &single, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &single, &100)
+        .is_ok());
 
     // Valid: exactly 64 chars
     let max_len = String::from_str(
@@ -213,11 +230,39 @@ fn register_service_validates_service_id_length_and_charset() {
         "abcdefghijklmnopqrstuvwxyz0123456789.ABCDEF-GHIJKLMNOP_QRSTUVWXY",
     );
     assert_eq!(max_len.len(), MAX_SERVICE_LEN);
-    assert!(h.client.try_register_service(&h.provider, &max_len, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &max_len, &100)
+        .is_ok());
 
     // Valid: combination of allowed symbols
     let symbols = String::from_str(&h.env, "my_service-v1.0");
-    assert!(h.client.try_register_service(&h.provider, &symbols, &100).is_ok());
+    assert!(h
+        .client
+        .try_register_service(&h.provider, &symbols, &100)
+        .is_ok());
+}
+
+#[test]
+fn service_registry_lists_unique_services_in_registration_order() {
+    use soroban_sdk::Vec as SVec;
+
+    let h = setup();
+    let first = String::from_str(&h.env, "first");
+    let second = String::from_str(&h.env, "second");
+    h.client.register_service(&h.provider, &first, &1_000);
+    h.client.register_service(&h.provider, &second, &2_000);
+    h.client.register_service(&h.provider, &first, &3_000);
+
+    assert_eq!(
+        h.client.list_services(&0, &100),
+        SVec::from_array(&h.env, [first.clone(), second.clone()]),
+    );
+    assert_eq!(
+        h.client.list_services(&1, &1),
+        SVec::from_array(&h.env, [second]),
+    );
+    assert!(h.client.list_services(&u32::MAX, &u32::MAX).is_empty());
 }
 
 #[test]
@@ -320,6 +365,17 @@ fn create_lease_validates_its_arguments() {
 
     let err = h
         .client
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &(crate::MAX_CALLS + 1),
+            &60,
+        )
+        .unwrap_err();
+    assert_eq!(err.unwrap(), Error::InvalidCalls);
+
+    let err = h
+        .client
         .try_create_lease(&h.consumer, &service_id(&h.env), &10, &0)
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidDuration);
@@ -338,6 +394,18 @@ fn create_lease_validates_its_arguments() {
         .try_create_lease(&h.consumer, &service_id(&h.env), &10, &60)
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::ServiceInactive);
+}
+
+#[test]
+fn settle_many_rejects_batches_above_the_limit() {
+    let h = setup();
+    let mut ids = soroban_sdk::Vec::new(&h.env);
+    for _ in 0..=crate::MAX_SETTLE_BATCH {
+        ids.push_back(1);
+    }
+
+    let err = h.client.try_settle_many(&ids).unwrap_err();
+    assert_eq!(err.unwrap(), Error::BatchTooLarge);
 }
 
 #[test]
@@ -366,7 +434,12 @@ fn create_lease_rejects_overflowing_and_excessive_durations() {
     // Upper bound exceeded (MAX_LEASE_DURATION + 1)
     let err = h
         .client
-        .try_create_lease(&h.consumer, &service_id(&h.env), &10, &(MAX_LEASE_DURATION + 1))
+        .try_create_lease(
+            &h.consumer,
+            &service_id(&h.env),
+            &10,
+            &(MAX_LEASE_DURATION + 1),
+        )
         .unwrap_err();
     assert_eq!(err.unwrap(), Error::InvalidDuration);
 
@@ -616,7 +689,8 @@ fn revoke_refunds_unused_calls_immediately() {
     let before = balance(&h, &h.consumer);
     let lease = h.client.revoke(&id);
     assert_eq!(balance(&h, &h.consumer), before + 9_000);
-    assert_eq!(balance(&h, &h.client.address), 1_000);
+    assert_eq!(balance(&h, &h.provider), 1_000);
+    assert_eq!(balance(&h, &h.client.address), 0);
     assert_eq!(h.client.remaining_calls(&id), 0);
     assert!(lease.settled);
 

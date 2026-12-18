@@ -25,7 +25,7 @@ function captureIo(): { io: CliIo; out: string[]; err: string[] } {
 
 /** Commands documented in the help output, e.g. `keylease acquire --service …`. */
 function documentedCommands(help: string): string[] {
-  return [...help.matchAll(/^ {2}keylease (\w+)/gm)].map((match) => match[1] as string);
+  return [...help.matchAll(/^ {2}keylease ([\w-]+)/gm)].map((match) => match[1] as string);
 }
 
 /** Every long option mentioned anywhere in the help output. */

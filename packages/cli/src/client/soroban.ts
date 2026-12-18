@@ -328,6 +328,76 @@ function contractErrorCode(detail: string): number | null {
   return match?.[1] === undefined ? null : Number(match[1]);
 }
 
+function isTransientError(error: unknown): boolean {
+  if (error instanceof Error) {
+    const message = error.message.toLowerCase();
+    if (
+      message.includes('timeout') ||
+      message.includes('econnrefused') ||
+      message.includes('enotfound')
+    ) {
+      return true;
+    }
+  }
+  if (typeof error !== 'object' || error === null) return false;
+  const status = (error as { status?: unknown }).status;
+  return typeof status === 'number' && (status === 429 || (status >= 500 && status < 600));
+}
+
+function getRetryAfterSeconds(error: unknown): number | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const retryAfter = (error as { retryAfter?: unknown }).retryAfter;
+  if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter > 0) {
+    return retryAfter;
+  }
+  if (typeof retryAfter !== 'string') return null;
+  const seconds = Number(retryAfter);
+  if (Number.isFinite(seconds) && seconds > 0) return seconds;
+  const date = new Date(retryAfter);
+  const delayMs = date.getTime() - Date.now();
+  return Number.isNaN(date.getTime()) || delayMs <= 0 ? null : Math.ceil(delayMs / 1000);
+}
+
+interface RetryConfig {
+  maxAttempts: number;
+  initialDelayMs: number;
+  maxDelayMs: number;
+  backoffMultiplier: number;
+}
+
+const DEFAULT_RETRY_CONFIG: RetryConfig = {
+  maxAttempts: 5,
+  initialDelayMs: 100,
+  maxDelayMs: 10_000,
+  backoffMultiplier: 2,
+};
+
+async function withRetry<T>(
+  operation: () => Promise<T>,
+  sleep: (ms: number) => Promise<void>,
+  config: Partial<RetryConfig> = {},
+): Promise<T> {
+  const settings = { ...DEFAULT_RETRY_CONFIG, ...config };
+  for (let attempt = 0; attempt < settings.maxAttempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isTransientError(error) || attempt === settings.maxAttempts - 1) throw error;
+      const retryAfter = getRetryAfterSeconds(error);
+      const backoff = Math.min(
+        settings.initialDelayMs * settings.backoffMultiplier ** attempt,
+        settings.maxDelayMs,
+      );
+      await sleep(
+        retryAfter === null
+          ? backoff
+          : Math.min(retryAfter * 1_000, settings.maxDelayMs),
+      );
+    }
+  }
+  throw new SorobanError('retry exhausted');
+}
+
 /**
  * Maps contract error codes to human-readable messages with actionable next steps.
  * See: https://github.com/KeyLease-Security/keylease-gateway#contract-reference
@@ -410,6 +480,31 @@ export function mapContractError(code: number | null): ErrorMessage {
       return {
         message: 'Operation not authorized',
         nextStep: 'You do not have permission for this operation. Check that you are using the correct account.',
+      };
+    case 15:
+      return {
+        message: 'Consumer cannot be the contract itself',
+        nextStep: 'Use a Stellar account address for the lease consumer.',
+      };
+    case 16:
+      return {
+        message: 'Settlement batch is too large',
+        nextStep: 'Settle at most 50 leases in one batch.',
+      };
+    case 17:
+      return {
+        message: 'Service identifier is invalid',
+        nextStep: 'Use 1 to 64 ASCII letters, numbers, dots, hyphens or underscores.',
+      };
+    case 18:
+      return {
+        message: 'Admin and gateway must be different accounts',
+        nextStep: 'Initialize the contract with distinct admin and gateway addresses.',
+      };
+    case 19:
+      return {
+        message: 'Contract is paused for new leases',
+        nextStep: 'Wait for the operator to resume the contract before creating a lease.',
       };
     default:
       return {

@@ -1,7 +1,7 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
-import { ContractCallError } from '../client/soroban.js';
-import { revokeCommand, settleCommand } from './lifecycle.js';
+import { ContractCallError, LeaseNotFoundError } from '../client/soroban.js';
+import { releaseCommand, revokeCommand, settleCommand, useCallCommand } from './lifecycle.js';
 import type { LeaseState } from '../client/soroban.js';
 import type { CliIo } from '../index.js';
 

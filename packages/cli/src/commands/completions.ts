@@ -13,7 +13,10 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--service': 'service identifier',
   '--calls': 'number of calls to prepay',
   '--duration': 'lease lifetime in seconds',
+  '--count': 'number of gateway calls to commit',
   '--secret': 'stellar secret seed of the consumer',
+  '--fee': 'transaction inclusion fee in stroops',
+  '--timeout': 'transaction envelope timeout in seconds',
   '--dry-run': 'quote the price without acquiring',
   '--lease': 'on-chain lease id',
   '--token': 'session bearer token',
@@ -24,6 +27,7 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--contract': 'keylease-core contract id',
   '--prune': 'remove expired sessions',
   '--json': 'machine-readable JSON output',
+  '--quiet': 'suppress human-readable success output',
   '--help': 'show help',
   '--version': 'show the CLI version',
 };
@@ -33,7 +37,10 @@ export const VALUE_FLAGS: readonly string[] = [
   '--service',
   '--calls',
   '--duration',
+  '--count',
   '--secret',
+  '--fee',
+  '--timeout',
   '--lease',
   '--token',
   '--file',
@@ -48,7 +55,15 @@ export interface CompletionCommand {
   flags: readonly string[];
 }
 
-const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json'] as const;
+const GLOBAL_FLAGS = [
+  '--help',
+  '--version',
+  '--network',
+  '--rpc',
+  '--contract',
+  '--json',
+  '--quiet',
+] as const;
 
 /**
  * The single command/flag table every shell script is rendered from. Keep it
@@ -59,37 +74,52 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'acquire',
     summary: 'Prepay a lease and mint a session bearer token',
-    flags: ['--service', '--calls', '--duration', '--secret', '--dry-run', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--service', '--calls', '--duration', '--secret', '--fee', '--timeout', '--dry-run', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
+  },
+  {
+    name: 'quote',
+    summary: 'Price a call batch without acquiring a lease',
+    flags: ['--service', '--calls', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
   },
   {
     name: 'env',
     summary: 'Write session keys into a local .env file',
-    flags: ['--service', '--file', '--json', '--help'],
+    flags: ['--service', '--file', '--json', '--quiet', '--help'],
   },
   {
     name: 'status',
     summary: 'Inspect a lease or verify a session token',
-    flags: ['--lease', '--token', '--check-chain', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--token', '--check-chain', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
   },
   {
     name: 'settle',
     summary: 'Settle a lease: provider payout and consumer refund',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
   },
   {
     name: 'revoke',
     summary: 'End a lease early and refund its unused calls',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
   },
   {
     name: 'release',
     summary: 'Release an expired lease to claim the consumer refund',
-    flags: ['--lease', '--secret', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
+  },
+  {
+    name: 'use-call',
+    summary: 'Commit gateway calls to a lease',
+    flags: ['--lease', '--count', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
+  },
+  {
+    name: 'whoami',
+    summary: 'Show resolved network, contract, consumer and local sessions',
+    flags: ['--secret', '--network', '--rpc', '--contract', '--json', '--quiet', '--help'],
   },
   {
     name: 'sessions',
     summary: 'List or prune locally stored leases',
-    flags: ['--prune', '--json', '--help'],
+    flags: ['--prune', '--json', '--quiet', '--help'],
   },
   {
     name: 'completions',

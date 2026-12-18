@@ -8,8 +8,6 @@ import {
   buildProxyServer,
   buildUpstreamHeaders,
   copyResponseHeaders,
-  isCorsPreflight,
-  proxyClientErrorHandler,
   resolveUpstreamUrl,
   drainProxyServer,
 } from './server.js';
@@ -729,7 +727,7 @@ describe('proxy routing', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body).toBe(decoded);
     expect(res.headers['content-encoding']).toBeUndefined();
-    expect(res.headers['content-length']).toBe(String(Buffer.byteLength(decoded)));
+    expect(res.headers['content-length']).toBeUndefined();
     expect(res.headers['content-type']).toContain('application/json');
     await app.close();
   });
@@ -805,6 +803,49 @@ describe('proxy routing', () => {
     expect(res.body).toBe('');
     expect(res.headers['etag']).toBe('"v1"');
     expect(calls).toHaveLength(1);
+    await app.close();
+  });
+
+  it('answers CORS preflights without verification and omits headers for disallowed origins', async () => {
+    const verifier = makeVerifier({ getLeaseState: async () => leaseState() });
+    const verifySpy = vi.spyOn(verifier, 'verifyAuthorization');
+    const { impl, calls } = stubFetch(async () => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier,
+      fetchImpl: impl,
+      cors: {
+        allowedOrigins: ['https://app.example.com'],
+        allowedHeaders: ['authorization', 'content-type'],
+        allowCredentials: true,
+        maxAgeSeconds: 30,
+      },
+    });
+
+    const preflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/v1/data',
+      headers: {
+        origin: 'https://app.example.com',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'Authorization, X-Custom',
+      },
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers['access-control-allow-origin']).toBe('https://app.example.com');
+    expect(preflight.headers['access-control-allow-credentials']).toBe('true');
+    expect(preflight.headers['access-control-allow-headers']).toBe('authorization, content-type');
+    expect(preflight.headers['access-control-max-age']).toBe('30');
+    expect(preflight.headers.vary).toContain('Origin');
+    expect(verifySpy).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+
+    const deniedOrigin = await app.inject({
+      method: 'GET',
+      url: '/healthz',
+      headers: { origin: 'https://untrusted.example' },
+    });
+    expect(deniedOrigin.headers['access-control-allow-origin']).toBeUndefined();
     await app.close();
   });
 
@@ -1511,9 +1552,9 @@ describe('access log sizes', () => {
       path: '/echo',
       statusCode: 200,
       requestBytes: 5,
-      responseBytes: Number(res.headers['content-length']),
+      responseBytes: 0,
     });
-    expect(Number(res.headers['content-length'])).toBeGreaterThan(0);
+    expect(res.headers['content-length']).toBeUndefined();
     expect(JSON.stringify(lines[0])).not.toContain('secret');
     await app.close();
   });

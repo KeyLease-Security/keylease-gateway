@@ -348,12 +348,26 @@ describe('acquire populates the service claim', () => {
         store,
         now: () => NOW * 1000,
         createClient: () => ({
+          async quote() {
+            return 500;
+          },
           async createLease(input) {
             created.push(input.service);
             return { leaseId: '42', txHash: 'tx-hash' };
           },
-          async quote() {
-            return 0;
+          async getLeaseState() {
+            return {
+              leaseId: '42',
+              service: 'weather-api',
+              provider: 'GPROVIDER',
+              consumer: consumer.publicKey(),
+              callsLimit: 10,
+              callsUsed: 0,
+              expiresAt: NOW + 300,
+              active: true,
+              settled: false,
+              pricePaid: 500,
+            };
           },
         }),
       },

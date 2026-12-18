@@ -21,7 +21,8 @@ A good report includes:
 
 The system architecture, assets, trust boundaries and attacker model are
 documented in [docs/architecture.md](./docs/architecture.md); use it to frame a
-report.
+report. The local CLI session cache and proxy image-scan exception process are
+documented in [docs/security.md](./docs/security.md).
 
 In scope:
 

@@ -228,3 +228,47 @@ jobs:
           command: check advisories
           manifest-path: contracts/keylease-core/Cargo.toml
           config: contracts/keylease-core/deny.toml
+
+  proxy-image-scan:
+    name: proxy · scheduled image scan
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build proxy image for scanning
+        run: docker build --file packages/proxy/Dockerfile --tag keylease-proxy:scheduled-scan .
+
+      - name: Scan proxy image with Trivy
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: keylease-proxy:scheduled-scan
+          format: sarif
+          output: trivy-proxy.sarif
+          severity: CRITICAL,HIGH
+          exit-code: 0
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('trivy-proxy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-proxy.sarif
+          category: proxy-container-scheduled
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scheduled-proxy-trivy-report
+          path: trivy-proxy.sarif
+          if-no-files-found: ignore
+          retention-days: 30

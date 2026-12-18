@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod as chmodFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Keypair } from '@stellar/stellar-sdk';
@@ -181,7 +181,6 @@ async function writeAtomic(path: string, contents: string): Promise<void> {
 
 export interface AcquireDeps {
   createClient?: (args: AcquireArgs) => Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'>;
-  createClient?: (args: AcquireArgs) => Pick<SorobanClient, 'createLease' | 'quote'>;
   store?: SessionStore;
   now?: () => number;
   readSecretFromStdin?: () => Promise<string>;
@@ -191,6 +190,7 @@ export interface EnvDeps {
   store?: SessionStore;
   readFile?: (path: string) => Promise<string>;
   writeFile?: (path: string, contents: string) => Promise<void>;
+  chmod?: (path: string, mode: number) => Promise<void>;
   now?: () => number;
 }
 
@@ -472,10 +472,30 @@ export function parseConsumerSecret(secret: string): Keypair {
   }
 }
 
+async function restrictEnvFile(
+  path: string,
+  chmod: (path: string, mode: number) => Promise<void>,
+): Promise<void> {
+  try {
+    await chmod(path, 0o600);
+  } catch (error) {
+    const code = errorCode(error);
+    if (
+      code === 'ENOENT' ||
+      code === 'EPERM' ||
+      code === 'ENOSYS' ||
+      code === 'ENOTSUP' ||
+      code === 'EOPNOTSUPP'
+    ) {
+      return;
+    }
+    throw error;
+  }
+}
+
 function defaultCreateClient(
   args: AcquireArgs,
 ): Pick<SorobanClient, 'createLease' | 'quote' | 'getLeaseState'> {
-function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote'> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
@@ -582,6 +602,11 @@ export async function acquireCommand(
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
   const client = createClient(args);
+  const secret =
+    args.dryRun && args.secret === undefined
+      ? undefined
+      : await resolveConsumerSecret(args.secret, { readSecretFromStdin: deps.readSecretFromStdin });
+  const consumer = secret === undefined ? undefined : parseConsumerSecret(secret);
   const quotedPricePaid = await client.quote(args.service, args.calls);
   if (
     !Number.isSafeInteger(quotedPricePaid) ||
@@ -589,18 +614,16 @@ export async function acquireCommand(
     quotedPricePaid % args.calls !== 0
   ) {
     throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
-  const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
+  }
 
   if (args.dryRun) {
-    const client = createClient(args);
-    const price = await client.quote(args.service, args.calls);
     const expiresAt = Math.floor(now() / 1000) + args.duration;
     renderDryRunOutput(
       {
         service: args.service,
         calls: args.calls,
         duration: args.duration,
-        price,
+        price: quotedPricePaid,
         expiresAt,
         consumer: consumer?.publicKey(),
       },
@@ -610,7 +633,7 @@ export async function acquireCommand(
     return 0;
   }
 
-  if (consumer === undefined || args.secret === undefined) {
+  if (consumer === undefined || secret === undefined) {
     throw new CliError('--secret is required unless --dry-run is set', 'missing_option');
   }
 
@@ -701,7 +724,10 @@ export function mergeEnv(existing: string, entries: Record<string, string>): str
     const rawVal = match[3] ?? '';
     if (key in entries && !emitted.has(key)) {
       emitted.add(key);
-      return `${exportPrefix}${key}=${quoteEnvValue(entries[key] as string)}`;
+      const comment = rawVal.startsWith('"')
+        ? /"\s+(#.*)$/.exec(rawVal)?.[1]
+        : /(\s+#.*)$/.exec(rawVal)?.[1];
+      return `${exportPrefix}${key}=${quoteEnvValue(entries[key] as string)}${comment ?? ''}`;
     }
     if (key in entries) return null; // drop duplicates
     return line;
@@ -739,6 +765,7 @@ export async function envCommand(
   const read = deps.readFile ?? ((path: string) => readFile(path, 'utf8'));
   const write =
     deps.writeFile ?? ((path: string, contents: string) => writeFile(path, contents, { mode: 0o600 }));
+  const chmod = deps.chmod ?? chmodFile;
   const now = deps.now ?? (() => Date.now());
   const currentSeconds = Math.floor(now() > 1e11 ? now() / 1000 : now());
 
@@ -765,11 +792,11 @@ export async function envCommand(
   const entries = envEntriesFor(session);
   // Tighten permissions on the read path too, in case the file already exists
   // wider than 0600 before new secrets are merged into it.
-  await restrictEnvFile(args.file, chmodFile);
+  await restrictEnvFile(args.file, chmod);
   const existing = await read(args.file).catch(() => '');
   const merged = mergeEnv(existing, entries);
   await write(args.file, merged);
-  await restrictEnvFile(args.file, chmodFile);
+  await restrictEnvFile(args.file, chmod);
 
   const keys = Object.keys(entries);
   if (args.json) {
