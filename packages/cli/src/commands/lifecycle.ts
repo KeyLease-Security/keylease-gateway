@@ -48,6 +48,10 @@ export interface SettleDeps {
   logger?: Logger;
 }
 
+export interface ReleaseDeps {
+  createClient?: (args: ReleaseArgs) => Pick<SorobanClient, 'release'>;
+}
+
 export interface UseCallDeps {
   createClient?: (args: UseCallArgs) => Pick<SorobanClient, 'useCalls'>;
 }

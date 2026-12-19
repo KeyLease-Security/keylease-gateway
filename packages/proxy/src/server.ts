@@ -76,28 +76,6 @@ export interface CircuitBreakerOptions {
   clock?: () => number;
 }
 
-export interface CorsOptions {
-  allowedOrigins?: string[];
-  allowedHeaders?: string[];
-  allowedMethods?: string[];
-  allowCredentials?: boolean;
-  maxAgeSeconds?: number;
-}
-
-interface ResolvedCorsOptions {
-  allowedOrigins: string[];
-  allowedHeaders: string[];
-  allowedMethods: string[];
-  allowCredentials: boolean;
-  maxAgeSeconds: number;
-}
-
-const DEFAULT_CORS_ALLOWED_HEADERS = ['authorization', 'content-type', 'x-request-id'];
-const DEFAULT_CORS_ALLOWED_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
-const CORS_EXPOSED_HEADERS = ['x-request-id', 'x-keylease-lease-id', 'x-keylease-calls-remaining'];
-const DROPPED_RESPONSE_HEADERS = new Set(['content-encoding']);
-const DEFAULT_CORS_MAX_AGE_SECONDS = 600;
-
 export class CircuitBreaker {
   readonly threshold: number;
   readonly cooldownMs: number;
@@ -350,7 +328,6 @@ export function buildUpstreamHeaders(
     allowedHeaders?: ReadonlySet<string> | string[];
     forwardAuthorization?: boolean;
     forwardHeaders?: Iterable<string> | undefined;
-    allowedHeaders?: ReadonlySet<string> | string[];
   } = {},
 ): Record<string, string> {
   const extraHeaders = options.forwardHeaders
@@ -374,10 +351,11 @@ export function buildUpstreamHeaders(
       }
       continue;
     }
-    if (
-      isAllowedForwardHeader(lower, extraHeaders) &&
-      (allowlist === undefined || allowlist.has(lower))
-    ) {
+    const permitted =
+      allowlist !== undefined
+        ? allowlist.has(lower)
+        : isAllowedForwardHeader(lower, extraHeaders);
+    if (permitted) {
       out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
     }
   }
@@ -601,16 +579,8 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
       clock: options.clock,
     });
   const forwardAuthorization = options.forwardAuthorization === true;
-  const forwardHeaders = options.forwardHeaders;
+  const forwardTraceHeaders = options.forwardTraceHeaders === true;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-  const cors = normalizeCors(options.cors);
-  const circuitBreaker =
-    options.circuitBreaker ??
-    new CircuitBreaker({
-      threshold: options.circuitBreakerThreshold,
-      cooldownMs: options.circuitBreakerCooldownMs,
-      clock: options.clock,
-    });
   const verificationRetryAfterSeconds = Math.max(
     1,
     Math.ceil(Math.min(verifier.cacheTtlMs, 30_000) / 1_000),
@@ -965,6 +935,30 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
 
       if (!response.headers.has('content-type')) {
         reply.type('application/octet-stream');
+      }
+
+      if (response.headers.has('content-encoding')) {
+        // fetch transparently decoded the body, so the upstream content-length
+        // no longer matches. Buffer the decoded bytes and advertise their size.
+        let body: Buffer;
+        try {
+          body = Buffer.from(await response.arrayBuffer());
+        } catch (error) {
+          if (clientAbortController.signal.aborted) return reply;
+          request.log.error({ err: error, target }, 'upstream response body failed');
+          return reply
+            .code(502)
+            .type('application/json; charset=utf-8')
+            .send({ error: 'bad_gateway', message: 'upstream response body could not be read' });
+        }
+        if (clientAbortController.signal.aborted) return reply;
+        reply.header('content-length', String(body.byteLength));
+        return reply.send(body);
+      }
+
+      const upstreamLength = response.headers.get('content-length');
+      if (upstreamLength !== null) {
+        reply.header('content-length', upstreamLength);
       }
 
       responseStream = Readable.fromWeb(response.body as WebReadableStream);

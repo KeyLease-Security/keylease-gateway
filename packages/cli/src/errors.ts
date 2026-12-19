@@ -18,5 +18,5 @@ export class CliError extends Error {
  * Replaces `kls1.<...>` with `kls1.<redacted>`.
  */
 export function redactToken(text: string): string {
-  return text.replace(/kls1\.[^\s]+/g, 'kls1.<redacted>');
+  return text.replace(/kls1\.[^\s,;:]+\.[^\s,;:]+/g, 'kls1.<redacted>');
 }

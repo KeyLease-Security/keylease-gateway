@@ -23,9 +23,13 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--network': 'network name',
   '--rpc': 'Soroban RPC endpoint',
   '--contract': 'keylease-core contract id',
+  '--count': 'number of calls to commit',
+  '--fee': 'transaction inclusion fee in stroops',
+  '--timeout': 'transaction envelope timeout in seconds',
   '--prune': 'remove expired sessions',
   '--unset': 'remove KeyLease session keys from the env file',
   '--json': 'machine-readable JSON output',
+  '--quiet': 'suppress human-readable success output',
   '--verbose': 'print debug diagnostics to stderr',
   '--help': 'show help',
   '--version': 'show the CLI version',
@@ -54,7 +58,7 @@ export interface CompletionCommand {
   flags: readonly string[];
 }
 
-const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json', '--verbose'] as const;
+const GLOBAL_FLAGS = ['--help', '--version', '--network', '--rpc', '--contract', '--json', '--quiet', '--verbose'] as const;
 
 /**
  * The single command/flag table every shell script is rendered from. Keep it
@@ -106,6 +110,11 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     name: 'sessions',
     summary: 'List or prune locally stored leases',
     flags: ['--prune', '--json', '--help'],
+  },
+  {
+    name: 'doctor',
+    summary: 'Check config, session store, RPC reachability and contract existence',
+    flags: ['--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'completions',
@@ -254,6 +263,7 @@ complete -c keylease -f
 complete -c keylease -s h -l help -d '${descriptionFor('--help')}'
 complete -c keylease -s V -l version -d '${descriptionFor('--version')}'
 complete -c keylease -l quiet -d '${descriptionFor('--quiet')}'
+complete -c keylease -l verbose -d '${descriptionFor('--verbose')}'
 ${subcommands}
 complete -c keylease -n '__fish_seen_subcommand_from completions' -x -a '${COMPLETION_SHELLS.join(' ')}'
 ${argCompletions}`;
