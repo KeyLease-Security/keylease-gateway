@@ -4,6 +4,7 @@ import {
   ContractCallError,
   LeaseNotFoundError,
   SorobanClient,
+  TransactionInterruptedError,
   mapContractError,
   parseLeaseId,
   parseLeaseState,
@@ -716,5 +717,59 @@ describe('SorobanClient.fromEnv', () => {
         factory,
       ),
     ).toThrow(/KEYLEASE_NETWORK/);
+  });
+});
+
+describe('transaction wait interruption', () => {
+  it('interrupts an in-flight wait on SIGINT and reports the transaction hash', async () => {
+    const hash = '0xabcdef';
+    let polls = 0;
+    const server = {
+      getAccount: async () => ({
+        accountId: () => 'GSOURCE',
+        sequenceNumber: () => '1',
+      }),
+      prepareTransaction: async (tx: unknown) => tx,
+      sendTransaction: async () => ({ status: 'PENDING', hash }),
+      getTransaction: async () => {
+        polls += 1;
+        return { status: 'NOT_FOUND' };
+      },
+      simulateTransaction: async () => ({}),
+    } as unknown as SorobanRpc;
+
+    const client = new SorobanClient({
+      server,
+      contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMDR4',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+    });
+    const signer = Keypair.random();
+
+    const promise = client.createLease({
+      service: 'weather-api',
+      calls: 1,
+      duration: 60,
+      consumer: signer,
+    });
+
+    // Wait until the polling loop has polled at least once (the signal handler
+    // is registered before the first poll, so it is active by now).
+    while (polls < 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    process.emit('SIGINT');
+
+    let error: unknown;
+    try {
+      await promise;
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(TransactionInterruptedError);
+    const interrupted = error as TransactionInterruptedError;
+    expect(interrupted.hash).toBe(hash);
+    expect(interrupted.message).toContain(hash);
+    expect(polls).toBeGreaterThanOrEqual(1);
   });
 });

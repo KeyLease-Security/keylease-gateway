@@ -5,6 +5,7 @@ import {
   parseArgv,
   renderHelp,
   run,
+  wrapLines,
   type CliIo,
 } from './index.js';
 import type { AcquireArgs, LeaseSession, QuoteArgs } from './commands/lease.js';
@@ -639,6 +640,42 @@ describe('parseArgv', () => {
     expect(after).toEqual(before);
     expect(after.command).toBe('quote');
   });
+
+  it('validates --service locally before any RPC or signing work', () => {
+    const base = ['--calls', '1', '--duration', '60'];
+
+    // Boundary: minimum length (1) is accepted
+    expect(parseArgv(['acquire', '--service', 'a', ...base, '--secret', SECRET]).command).toBe(
+      'acquire',
+    );
+    // Boundary: maximum length (64) is accepted
+    const max64 = 'a'.repeat(64);
+    expect(
+      parseArgv(['acquire', '--service', max64, ...base, '--secret', SECRET]).command,
+    ).toBe('acquire');
+    // Legal characters: letters, digits, '-', '_', '.'
+    expect(
+      parseArgv(['acquire', '--service', 'Weather-API.v2_1', ...base, '--secret', SECRET]).command,
+    ).toBe('acquire');
+
+    const expectInvalid = (argv: string[]) =>
+      expectCliError(() => parseArgv(argv), 'invalid_option');
+
+    // One over the maximum length is rejected
+    expectInvalid(['acquire', '--service', 'a'.repeat(65), ...base, '--secret', SECRET]);
+    expectInvalid(['quote', '--service', 'a'.repeat(65), '--calls', '1']);
+    // Illegal characters are rejected
+    expectInvalid(['acquire', '--service', 'bad/service', ...base, '--secret', SECRET]);
+    expectInvalid(['acquire', '--service', 'bad service', ...base, '--secret', SECRET]);
+    expectInvalid(['acquire', '--service', 'bad@service', ...base, '--secret', SECRET]);
+    expectInvalid(['env', '--service', 'bad/service']);
+    // Error message includes the documented limits
+    const error = expectCliError(
+      () => parseArgv(['acquire', '--service', 'a'.repeat(65), ...base, '--secret', SECRET]),
+      'invalid_option',
+    );
+    expect(error.message).toContain('1-64');
+  });
 });
 
 describe('renderHelp', () => {
@@ -669,6 +706,61 @@ describe('renderHelp', () => {
     expect(renderHelp()).toContain(
       'https://github.com/KeyLease-Security/keylease-gateway/blob/main/docs/contract-errors.md',
     );
+  });
+
+  it('keeps --version consistent with package.json', async () => {
+    const pkg = await import('../package.json', { with: { type: 'json' } });
+    const { io, out } = captureIo();
+    expect(await run(['--version'], io)).toBe(0);
+    expect(out.join('\n')).toContain(`keylease ${pkg.default.version}`);
+  });
+
+  it('wraps every help line at 80 columns without overlong lines', () => {
+    const help = renderHelp();
+    for (const line of help.split('\n')) {
+      // The contract-errors.md URL is an unbreakable reference token (like a
+      // long flag name); it is intentionally not split.
+      if (line.includes('keylease-gateway/blob/main/docs/contract-errors.md')) continue;
+      expect(line.length).toBeLessThanOrEqual(80);
+    }
+  });
+
+  it('keeps long flags whole instead of splitting them', () => {
+    const help = renderHelp();
+    expect(help).toContain('-h, --help');
+    expect(help).toContain('--check-chain');
+    expect(help).toContain('--service <id>');
+  });
+});
+
+describe('wrapLines', () => {
+  it('wraps text at the default width of 80 columns', () => {
+    const text = 'a'.repeat(50) + ' ' + 'b'.repeat(50);
+    const lines = wrapLines(text);
+    expect(lines).toHaveLength(2);
+    expect(lines[0].length).toBe(50);
+    expect(lines[1].length).toBe(50);
+  });
+
+  it('accepts a configurable width', () => {
+    const text = 'one two three four five';
+    expect(wrapLines(text, 10)).toEqual(['one two', 'three four', 'five']);
+    expect(wrapLines(text, 4)).toEqual(['one', 'two', 'three', 'four', 'five']);
+  });
+
+  it('treats tabs as word separators', () => {
+    expect(wrapLines('one\ttwo\tthree', 10)).toEqual(['one two', 'three']);
+  });
+
+  it('never splits a single long token, even when it exceeds the width', () => {
+    const longFlag = '--' + 'a'.repeat(100);
+    const lines = wrapLines(longFlag + ' some description', 80);
+    expect(lines[0]).toBe(longFlag);
+    expect(lines).toContain('some description');
+  });
+
+  it('returns an empty array for empty input', () => {
+    expect(wrapLines('')).toEqual([]);
   });
 });
 

@@ -175,6 +175,21 @@ export class LeaseNotFoundError extends SorobanError {
   }
 }
 
+/**
+ * Thrown when a user interrupts a transaction wait with SIGINT. Carries the
+ * transaction hash so the caller can report it and let the user check an
+ * explorer without knowing whether the transaction was submitted.
+ */
+export class TransactionInterruptedError extends SorobanError {
+  readonly hash: string;
+
+  constructor(hash: string) {
+    super(`transaction ${hash} was interrupted by SIGINT`);
+    this.name = 'TransactionInterruptedError';
+    this.hash = hash;
+  }
+}
+
 /** Raised when the contract itself traps with one of its `Error` variants. */
 export class ContractCallError extends SorobanError {
   readonly code: number | null;
@@ -220,6 +235,27 @@ export interface ClientEnv {
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Sleeps for `ms` milliseconds, but resolves early with `'interrupted'` if the
+ * `interrupt` promise resolves first (e.g. a SIGINT was received). The
+ * underlying timer is always cleared, even when the sleep is interrupted.
+ */
+async function interruptibleSleep(
+  ms: number,
+  interrupt: Promise<void>,
+): Promise<'slept' | 'interrupted'> {
+  let timer: NodeJS.Timeout | undefined;
+  const slept = new Promise<'slept'>((resolve) => {
+    timer = setTimeout(() => resolve('slept'), ms);
+  });
+  const outcome = await Promise.race([
+    slept,
+    interrupt.then(() => 'interrupted' as const),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  return outcome;
 }
 
 function requireFiniteNumber(value: unknown, field: string): number {
@@ -918,24 +954,46 @@ export class SorobanClient {
 
   private async awaitTransaction(hash: string): Promise<rpc.Api.GetTransactionResponse> {
     let lastStatus: string = 'NOT_FOUND';
-    for (let attempt = 0; attempt < this.txPollAttempts; attempt += 1) {
-      const start = performance.now();
-      const result = await this.server.getTransaction(hash);
-      lastStatus = result.status;
-      this.logger.debug(
-        `rpc getTransaction attempt ${attempt + 1}/${this.txPollAttempts} status=${result.status} in ${elapsedMs(start)}ms`,
-      );
-      if (
-        result.status === rpc.Api.GetTransactionStatus.SUCCESS ||
-        result.status === rpc.Api.GetTransactionStatus.FAILED
-      ) {
-        return result;
+    // Scoped signal handler: lets a user interrupt a slow wait and learn the
+    // transaction hash instead of seeing a raw stack trace. Any previously
+    // registered SIGINT listeners are suspended for the duration of the wait
+    // and restored in `finally` so a single SIGINT is only handled once.
+    const previousListeners = process.listeners('SIGINT');
+    process.removeAllListeners('SIGINT');
+    let interruptResolve: (() => void) | undefined;
+    const interrupt = new Promise<void>((resolve) => {
+      interruptResolve = resolve;
+    });
+    const onSignal = () => {
+      interruptResolve?.();
+    };
+    process.once('SIGINT', onSignal);
+    try {
+      for (let attempt = 0; attempt < this.txPollAttempts; attempt += 1) {
+        const start = performance.now();
+        const result = await this.server.getTransaction(hash);
+        lastStatus = result.status;
+        this.logger.debug(
+          `rpc getTransaction attempt ${attempt + 1}/${this.txPollAttempts} status=${result.status} in ${elapsedMs(start)}ms`,
+        );
+        if (
+          result.status === rpc.Api.GetTransactionStatus.SUCCESS ||
+          result.status === rpc.Api.GetTransactionStatus.FAILED
+        ) {
+          return result;
+        }
+        if (attempt < this.txPollAttempts - 1) {
+          const outcome = await interruptibleSleep(this.txPollIntervalMs, interrupt);
+          if (outcome === 'interrupted') {
+            throw new TransactionInterruptedError(hash);
+          }
+        }
       }
-      if (attempt < this.txPollAttempts - 1) {
-        await this.sleep(this.txPollIntervalMs);
-      }
+      throw new SorobanError(`timed out waiting for transaction ${hash} (last status: ${lastStatus})`);
+    } finally {
+      process.removeListener('SIGINT', onSignal);
+      for (const listener of previousListeners) process.on('SIGINT', listener);
     }
-    throw new SorobanError(`timed out waiting for transaction ${hash} (last status: ${lastStatus})`);
   }
 }
 
