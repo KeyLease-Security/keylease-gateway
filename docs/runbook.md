@@ -643,23 +643,39 @@ stellar keys add admin-ops --secret-key
 
 ### 4.3 Perform the rotation
 
-1. Point the contract at the new gateway (admin-signed, on-chain):
+Use the two-step handover so a typo in the new address cannot stop quota
+commits. The immediate admin-only `set_gateway` entry point still exists, but
+the two-step path is the default.
+
+1. Nominate the new gateway (admin-signed, on-chain). Nothing changes yet:
 
    ```bash
    stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
-     --source-account admin-ops -- set_gateway --gateway "$NEW_GATEWAY_PUBLIC_KEY"
+     --source-account admin-ops -- propose_gateway --new_gateway "$NEW_GATEWAY_PUBLIC_KEY"
    ```
 
-2. Confirm it landed by reading, not by the command's output:
+   The contract emits `gateway_proposed`. The admin address is rejected with
+   `Error(Contract, #18)`.
+
+2. The new gateway accepts the handover (new-key-signed, on-chain):
+
+   ```bash
+   stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
+     --source-account new-gateway -- accept_gateway
+   ```
+
+   The contract emits `gateway_changed` and clears the pending slot.
+
+3. Confirm it landed by reading, not by the command's output:
 
    ```bash
    stellar contract invoke --id "$KEYLEASE_CONTRACT_ID" --network "$KEYLEASE_NETWORK" \
      --send=no --source-account "$READ_ONLY_SOURCE" -- get_config
    ```
 
-   `gateway` must be the new address. The contract also emits a `gateway` event.
+   `gateway` must be the new address.
 
-3. Update `KEYLEASE_GATEWAY_SECRET` in the secret store and roll the proxy with
+4. Update `KEYLEASE_GATEWAY_SECRET` in the secret store and roll the proxy with
    the graceful procedure in [§5](#5-restarting-without-losing-calls). From
    step 1 until the last instance is restarted, every `use_call` is rejected
    with `Error(Contract, #14)` and logged as
@@ -689,11 +705,12 @@ Rollback differs by layer — be precise in the incident record:
 * **Configuration rollback** (restore the previous `KEYLEASE_GATEWAY_SECRET`
   and restart) only restores the ability to commit if the on-chain gateway is
   *still* the old address. It is the right rollback when the new key was bad
-  before `set_gateway` landed, or when `set_gateway` itself failed.
+  before `accept_gateway` (or `set_gateway`) landed, or when it failed. A
+  pending proposal alone changes nothing; overwrite it or let it expire.
 * **On-chain rollback** is a second on-chain change: after a successful
-  `set_gateway`, the contract only accepts the new gateway, so restoring an old
-  environment variable changes nothing. To go back you must call
-  `set_gateway` again with the old address, signed by the admin — another
+  `accept_gateway` (or `set_gateway`), the contract only accepts the new
+  gateway, so restoring an old environment variable changes nothing. To go
+  back you must rotate again to the old address, signed by the admin — another
   transaction, another failure window, and a decision that needs the same
   authority as the forward change.
 * **Compromised key**: rotate forward to a *new* key, never back to the

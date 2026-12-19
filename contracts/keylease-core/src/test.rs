@@ -836,6 +836,190 @@ fn set_gateway_rejects_the_admin_address() {
 }
 
 #[test]
+fn gateway_transfer_is_two_step() {
+    let h = setup();
+    let next = Address::generate(&h.env);
+
+    h.client.propose_gateway(&next);
+    // The proposal alone changes nothing: the nominee has not accepted yet.
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+
+    h.client.accept_gateway();
+    assert_eq!(h.client.get_config().gateway, next);
+
+    // The pending slot is cleared on accept, so a second accept is rejected.
+    let err = h.client.try_accept_gateway().unwrap_err();
+    assert_eq!(err.unwrap(), Error::Unauthorized);
+}
+
+#[test]
+fn accept_gateway_without_a_proposal_is_rejected() {
+    let h = setup();
+    let err = h.client.try_accept_gateway().unwrap_err();
+    assert_eq!(err.unwrap(), Error::Unauthorized);
+}
+
+#[test]
+fn proposing_a_new_gateway_requires_the_admin() {
+    let h = setup();
+    let next = Address::generate(&h.env);
+    h.env.mock_auths(&[]);
+    let err = h.client.try_propose_gateway(&next).unwrap_err();
+    assert!(
+        err.is_err(),
+        "only the current admin may propose a gateway"
+    );
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+    let err = h.client.try_accept_gateway().unwrap_err();
+    assert_eq!(err.unwrap(), Error::Unauthorized);
+}
+
+#[test]
+fn propose_gateway_rejects_the_admin_address() {
+    use soroban_sdk::testutils::Events as _;
+
+    let h = setup();
+    let err = h.client.try_propose_gateway(&h.admin).unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
+    // Nothing was stored and no `gateway_proposed` event was published.
+    assert!(h.env.events().all().events().is_empty());
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+    let err = h.client.try_accept_gateway().unwrap_err();
+    assert_eq!(err.unwrap(), Error::Unauthorized);
+}
+
+#[test]
+fn accepting_the_gateway_handover_requires_the_nominee() {
+    use soroban_sdk::{testutils::MockAuth, testutils::MockAuthInvoke, IntoVal};
+
+    let h = setup();
+    let next = Address::generate(&h.env);
+    h.client.propose_gateway(&next);
+
+    // No signatures at all.
+    h.env.mock_auths(&[]);
+    let err = h.client.try_accept_gateway().unwrap_err();
+    assert!(err.is_err(), "the nominee must authorise the handover");
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+
+    // A signature from someone other than the nominee for this exact call.
+    let attacker = Address::generate(&h.env);
+    h.env.mock_auths(&[MockAuth {
+        address: &attacker,
+        invoke: &MockAuthInvoke {
+            contract: &h.contract_id,
+            fn_name: "accept_gateway",
+            args: ().into_val(&h.env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(h.client.try_accept_gateway().unwrap_err().is_err());
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+
+    // The pending proposal survives the failed attempts and still awaits the nominee.
+    h.env.mock_all_auths();
+    h.client.accept_gateway();
+    assert_eq!(h.client.get_config().gateway, next);
+}
+
+#[test]
+fn proposing_a_new_gateway_overwrites_the_pending_one() {
+    let h = setup();
+    let first = Address::generate(&h.env);
+    let second = Address::generate(&h.env);
+
+    h.client.propose_gateway(&first);
+    h.client.propose_gateway(&second);
+    h.client.accept_gateway();
+
+    // Only the latest proposal takes effect.
+    assert_eq!(h.client.get_config().gateway, second);
+    assert_ne!(h.client.get_config().gateway, first);
+}
+
+#[test]
+fn accept_gateway_rejects_a_nominee_that_became_admin() {
+    let h = setup();
+    let next = Address::generate(&h.env);
+
+    h.client.propose_gateway(&next);
+    h.client.propose_admin(&next);
+    h.client.accept_admin();
+    assert_eq!(h.client.get_config().admin, next);
+
+    // Accepting now would make the gateway equal to the admin.
+    let err = h.client.try_accept_gateway().unwrap_err();
+    assert_eq!(err.unwrap(), Error::SameAdminAndGateway);
+    assert_eq!(h.client.get_config().gateway, h.gateway);
+}
+
+#[test]
+fn pending_gateway_uses_instance_storage_like_pending_admin() {
+    let h = setup();
+    let next = Address::generate(&h.env);
+
+    h.client.propose_gateway(&next);
+    let pending: Option<Address> = h.env.as_contract(&h.contract_id, || {
+        h.env.storage().instance().get(&crate::DataKey::PendingGateway)
+    });
+    assert_eq!(pending, Some(next.clone()));
+
+    h.client.accept_gateway();
+    let pending: Option<Address> = h.env.as_contract(&h.contract_id, || {
+        h.env.storage().instance().get(&crate::DataKey::PendingGateway)
+    });
+    assert_eq!(pending, None);
+    assert_eq!(h.client.get_config().gateway, next);
+}
+
+#[test]
+fn gateway_transfer_emits_proposal_and_change_events() {
+    use soroban_sdk::{testutils::Events as _, IntoVal, Symbol, Vec as SVec};
+
+    let h = setup();
+    let next = Address::generate(&h.env);
+    h.client.propose_gateway(&next);
+    assert_eq!(
+        h.env.events().all(),
+        SVec::from_array(
+            &h.env,
+            [(
+                h.client.address.clone(),
+                SVec::from_array(
+                    &h.env,
+                    [
+                        Symbol::new(&h.env, "gateway_proposed").into_val(&h.env),
+                        h.admin.clone().into_val(&h.env),
+                        next.clone().into_val(&h.env),
+                    ],
+                ),
+                (1u32, h.env.ledger().timestamp()).into_val(&h.env),
+            )],
+        ),
+    );
+
+    h.client.accept_gateway();
+    assert_eq!(
+        h.env.events().all(),
+        SVec::from_array(
+            &h.env,
+            [(
+                h.client.address.clone(),
+                SVec::from_array(
+                    &h.env,
+                    [
+                        Symbol::new(&h.env, "gateway_changed").into_val(&h.env),
+                        next.clone().into_val(&h.env),
+                    ],
+                ),
+                (1u32, h.env.ledger().timestamp()).into_val(&h.env),
+            )],
+        ),
+    );
+    assert_eq!(h.client.get_config().gateway, next);
+}
+
+#[test]
 fn init_rejects_the_same_admin_and_gateway() {
     let env = Env::default();
     env.mock_all_auths();
@@ -1484,6 +1668,79 @@ mod consumer_lease_index {
                 ids[(MAX_CONSUMER_LEASES_PAGE + 1) as usize]
             ]
         );
+    }
+
+    /// #282: table-driven pagination bounds over a single seeded index.
+    #[test]
+    fn pagination_bounds_are_table_driven() {
+        let h = setup();
+        register(&h);
+        let max = MAX_CONSUMER_LEASES_PAGE as usize;
+        // More than one full page so clamping is observable.
+        let total = max + 3;
+        let ids: std::vec::Vec<u64> = (0..total).map(|_| lease_for(&h, &h.consumer)).collect();
+        let total_u32 = total as u32;
+
+        // (start, limit, expected slice in ids)
+        let cases: std::vec::Vec<(u32, u32, std::ops::Range<usize>)> = std::vec![
+            (0, 0, 0..0),                           // zero limit: empty page
+            (3, 0, 0..0),                           // zero limit mid-index
+            (0, 1, 0..1),                           // single entry
+            (0, MAX_CONSUMER_LEASES_PAGE - 1, 0..max - 1), // one below max page size
+            (0, MAX_CONSUMER_LEASES_PAGE, 0..max),  // exact max page size
+            (0, MAX_CONSUMER_LEASES_PAGE + 1, 0..max), // one over max is clamped
+            (0, u32::MAX, 0..max),                  // huge limit is clamped
+            (max as u32, MAX_CONSUMER_LEASES_PAGE, max..total), // second page at boundary
+            (max as u32, u32::MAX, max..total),     // clamp on second page
+            (max as u32 - 1, 2, max - 1..max + 1),  // crosses the page boundary
+            (max as u32 - 1, MAX_CONSUMER_LEASES_PAGE, max - 1..total), // trims at end
+            (total_u32, MAX_CONSUMER_LEASES_PAGE, total..total), // start at end
+            (total_u32 + 1, MAX_CONSUMER_LEASES_PAGE, total..total), // start past end
+            (u32::MAX, 1, total..total),            // saturated start+limit
+        ];
+
+        for (start, limit, expected_range) in cases {
+            let got = h.client.get_consumer_leases(&h.consumer, &start, &limit);
+            let got: std::vec::Vec<u64> = got.iter().collect();
+            let expected: std::vec::Vec<u64> = ids[expected_range].to_vec();
+            assert_eq!(got, expected, "start={start} limit={limit}");
+        }
+    }
+
+    #[test]
+    fn consecutive_pages_are_ordered_and_duplicate_free() {
+        let h = setup();
+        register(&h);
+        let max = MAX_CONSUMER_LEASES_PAGE;
+        let total = max + 3;
+        let ids: std::vec::Vec<u64> = (0..total).map(|_| lease_for(&h, &h.consumer)).collect();
+
+        // Walk the whole index with several page sizes, including the clamped
+        // maximum, and check order plus uniqueness on every page.
+        for page_size in [1u32, 7, max, max + 1, u32::MAX] {
+            let mut walked = std::vec::Vec::new();
+            let mut start = 0u32;
+            loop {
+                let page = h.client.get_consumer_leases(&h.consumer, &start, &page_size);
+                let clamped = page_size.min(max);
+                assert!(page.len() <= clamped, "page_size={page_size} start={start}");
+                if page.is_empty() {
+                    break;
+                }
+                let page_vec: std::vec::Vec<u64> = page.iter().collect();
+                // Strictly ascending ids: sorted and no duplicates.
+                assert!(
+                    page_vec.windows(2).all(|w| w[0] < w[1]),
+                    "page not strictly ordered: page_size={page_size} start={start}"
+                );
+                walked.extend(page_vec);
+                start += page.len();
+                if page.len() < clamped {
+                    break;
+                }
+            }
+            assert_eq!(walked, ids, "page_size={page_size}");
+        }
     }
 
     #[test]

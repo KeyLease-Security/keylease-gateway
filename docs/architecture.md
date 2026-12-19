@@ -277,6 +277,7 @@ persistent storage tracks the TTL of each key independently.
 | --- | --- | --- | --- | --- |
 | `Config` | `Config` (`admin`, `token`, `gateway`, `lease_count`, `paused`) | Instance | `bump_instance_ttl` via `load_config` and `store_config`; this extends the shared instance TTL | `init`, `set_gateway`, `set_paused`, `create_lease` |
 | `PendingAdmin` | `Address` | Instance | `bump_instance_ttl`; reads follow `load_config`, and writes bump the shared instance TTL | `propose_admin` (set); `accept_admin` (remove) |
+| `PendingGateway` | `Address` | Instance | `bump_instance_ttl`; reads follow `load_config`, and writes bump the shared instance TTL | `propose_gateway` (set); `accept_gateway` (remove) |
 | `Service(String)` | `Service` | Persistent | `bump_persistent_ttl` on writes and successful `load_service` reads | `register_service`, `set_service_active`, `create_lease` |
 | `Lease(u64)` | `Lease` | Persistent | `bump_persistent_ttl` on writes and successful `load_lease` reads | `create_lease`, `use_call`, `revoke`, `settle` (`revoke_expired_lease` and `settle_many` delegate to these writers) |
 | `ConsumerLeases(Address)` | `u32` lease count | Persistent | `bump_persistent_ttl` when an existing count is read or when it is written | `create_lease` (append to the consumer index) |

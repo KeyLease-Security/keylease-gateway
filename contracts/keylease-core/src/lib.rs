@@ -111,9 +111,10 @@ pub struct Config {
     pub token: Address,
     /// Account allowed to commit served calls (`use_call`).
     ///
-    /// Invariant: never equal to `admin`. `init` and `set_gateway` both reject
-    /// it with [`Error::SameAdminAndGateway`], so the key that commits quota
-    /// cannot also rotate roles, pause or upgrade the contract.
+    /// Invariant: never equal to `admin`. `init`, `set_gateway` and
+    /// `propose_gateway` all reject it with [`Error::SameAdminAndGateway`], so
+    /// the key that commits quota cannot also rotate roles, pause or upgrade
+    /// the contract.
     pub gateway: Address,
     pub lease_count: u64,
     /// Emergency switch for new leases. While `true`, `create_lease` fails
@@ -157,6 +158,8 @@ pub enum DataKey {
     Config,
     /// Admin nominated by the current admin, awaiting `accept_admin`.
     PendingAdmin,
+    /// Gateway nominated by the current admin, awaiting `accept_gateway`.
+    PendingGateway,
     Service(soroban_sdk::String),
     /// List of registered service IDs in insertion order (append-only).
     ServiceList,
@@ -414,6 +417,56 @@ impl KeyleaseCore {
         env.events().publish(
             (Symbol::new(&env, "gateway"), gateway),
             env.ledger().timestamp(),
+        );
+        Ok(())
+    }
+
+    /// Admin-only: nominate the next gateway. The rotation only takes effect
+    /// once the nominee calls `accept_gateway`, so a typo in the new address
+    /// cannot silently stop on-chain quota commits.
+    ///
+    /// The nominee may not be the current admin (`SameAdminAndGateway`), the
+    /// same separation of roles `init` and `set_gateway` enforce. A second
+    /// proposal overwrites the pending address until it is accepted.
+    pub fn propose_gateway(env: Env, new_gateway: Address) -> Result<(), Error> {
+        let config = load_config(&env)?;
+        config.admin.require_auth();
+        if new_gateway == config.admin {
+            return Err(Error::SameAdminAndGateway);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingGateway, &new_gateway);
+        bump_instance_ttl(&env);
+        env.events().publish(
+            (Symbol::new(&env, "gateway_proposed"), config.admin, new_gateway),
+            (1u32, env.ledger().timestamp()),
+        );
+        Ok(())
+    }
+
+    /// Completes a gateway rotation started by `propose_gateway`. Requires the
+    /// nominee's auth and clears the pending entry, so accepting twice fails
+    /// with `Unauthorized` (there is no proposal left to accept). The nominee
+    /// is rejected with `SameAdminAndGateway` if it became the admin after the
+    /// proposal was made.
+    pub fn accept_gateway(env: Env) -> Result<(), Error> {
+        let mut config = load_config(&env)?;
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingGateway)
+            .ok_or(Error::Unauthorized)?;
+        pending.require_auth();
+        if pending == config.admin {
+            return Err(Error::SameAdminAndGateway);
+        }
+        config.gateway = pending.clone();
+        env.storage().instance().remove(&DataKey::PendingGateway);
+        store_config(&env, &config);
+        env.events().publish(
+            (Symbol::new(&env, "gateway_changed"), pending),
+            (1u32, env.ledger().timestamp()),
         );
         Ok(())
     }

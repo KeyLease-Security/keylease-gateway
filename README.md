@@ -725,7 +725,9 @@ To keep deployment fees low and ensure execution fits safely within Soroban reso
 | Entry point | Auth | Description |
 | --- | --- | --- |
 | `init(admin, token, gateway)` | admin | One-time setup with the escrow token (native SAC) and the gateway account (`admin != gateway`) |
-| `set_gateway(gateway)` | admin | Rotate the account allowed to commit quota |
+| `set_gateway(gateway)` | admin | Immediately rotate the account allowed to commit quota (`admin != gateway`) |
+| `propose_gateway(new_gateway)` | admin | Nominate the next gateway; nothing changes until the nominee accepts. Rejects the admin address with `SameAdminAndGateway` |
+| `accept_gateway()` | pending gateway | Complete a gateway rotation (the nominee must authorise) and clear the pending slot |
 | `set_paused(paused)` | admin | Emergency pause: while `true`, `create_lease` fails with `Paused` before any escrow moves; existing leases keep being served, revoked and settled |
 | `propose_admin(new_admin)` | admin | Nominate the next admin; nothing changes until the nominee accepts |
 | `accept_admin()` | pending admin | Complete a handover (the nominee must authorise) and clear the pending slot |
@@ -861,8 +863,9 @@ regression measured 43,749 instructions for the presence check versus 44,911
 for loading the full config (about 2.6% fewer). Exact instruction counts can
 vary with SDK/host versions.
 
-Storage: `Config` and the pending admin (`PendingAdmin`, set by
-`propose_admin`) in instance storage; `Service(String)`, `Lease(u64)`,
+Storage: `Config`, the pending admin (`PendingAdmin`, set by `propose_admin`)
+and the pending gateway (`PendingGateway`, set by `propose_gateway`) in
+instance storage; `Service(String)`, `Lease(u64)`,
 `ConsumerLeases(Address)`, `ConsumerLease(Address, u32)`,
 `ProviderServices(Address)`, and `ProviderService(Address, u32)` as persistent
 entries with TTL bumps (`MIN_TTL` 7 days, `EXTEND_TO` 30 days).
@@ -871,7 +874,8 @@ and on reads: `load_config`, `load_service` and `load_lease` extend the entry
 when its TTL falls below `MIN_TTL`, so a lease that is only ever simulated or
 read stays alive. `extend_ttl` is a no-op above the threshold, so the hot read
 path costs one storage access and no write.
-Events: `init`, `gateway`, `admin_proposed`, `admin_changed`,
+Events: `init`, `gateway`, `gateway_proposed`, `gateway_changed`,
+`admin_proposed`, `admin_changed`,
 `service_registered`, `lease_created`, `calls_committed`, `lease_revoked`,
 `lease_settled`, `contract_updated`.
 `service_registered`, `lease_created`, `lease_extended`, `calls_committed`,

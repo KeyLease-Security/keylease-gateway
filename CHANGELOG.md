@@ -17,6 +17,12 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- Two-step gateway transfer: `propose_gateway(new_gateway)` stores the
+  nominee in `DataKey::PendingGateway` (instance storage, same TTL handling as
+  `PendingAdmin`) and `accept_gateway()` requires the nominee's auth before
+  rotating `Config.gateway`. Proposals reject the admin address with
+  `SameAdminAndGateway`, can be overwritten, and emit `gateway_proposed` /
+  `gateway_changed`. The immediate `set_gateway` entry point is unchanged (#272).
 - `docs/contract-errors.md`: every contract error code 1–16 with its exact
   variant name, typical cause, fix and CLI message, and which errors the CLI
   checks locally. Linked from the README contract error section, the
