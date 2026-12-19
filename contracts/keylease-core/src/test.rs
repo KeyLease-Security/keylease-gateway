@@ -1486,6 +1486,79 @@ mod consumer_lease_index {
         );
     }
 
+    /// #282: table-driven pagination bounds over a single seeded index.
+    #[test]
+    fn pagination_bounds_are_table_driven() {
+        let h = setup();
+        register(&h);
+        let max = MAX_CONSUMER_LEASES_PAGE as usize;
+        // More than one full page so clamping is observable.
+        let total = max + 3;
+        let ids: std::vec::Vec<u64> = (0..total).map(|_| lease_for(&h, &h.consumer)).collect();
+        let total_u32 = total as u32;
+
+        // (start, limit, expected slice in ids)
+        let cases: std::vec::Vec<(u32, u32, std::ops::Range<usize>)> = std::vec![
+            (0, 0, 0..0),                           // zero limit: empty page
+            (3, 0, 0..0),                           // zero limit mid-index
+            (0, 1, 0..1),                           // single entry
+            (0, MAX_CONSUMER_LEASES_PAGE - 1, 0..max - 1), // one below max page size
+            (0, MAX_CONSUMER_LEASES_PAGE, 0..max),  // exact max page size
+            (0, MAX_CONSUMER_LEASES_PAGE + 1, 0..max), // one over max is clamped
+            (0, u32::MAX, 0..max),                  // huge limit is clamped
+            (max as u32, MAX_CONSUMER_LEASES_PAGE, max..total), // second page at boundary
+            (max as u32, u32::MAX, max..total),     // clamp on second page
+            (max as u32 - 1, 2, max - 1..max + 1),  // crosses the page boundary
+            (max as u32 - 1, MAX_CONSUMER_LEASES_PAGE, max - 1..total), // trims at end
+            (total_u32, MAX_CONSUMER_LEASES_PAGE, total..total), // start at end
+            (total_u32 + 1, MAX_CONSUMER_LEASES_PAGE, total..total), // start past end
+            (u32::MAX, 1, total..total),            // saturated start+limit
+        ];
+
+        for (start, limit, expected_range) in cases {
+            let got = h.client.get_consumer_leases(&h.consumer, &start, &limit);
+            let got: std::vec::Vec<u64> = got.iter().collect();
+            let expected: std::vec::Vec<u64> = ids[expected_range].to_vec();
+            assert_eq!(got, expected, "start={start} limit={limit}");
+        }
+    }
+
+    #[test]
+    fn consecutive_pages_are_ordered_and_duplicate_free() {
+        let h = setup();
+        register(&h);
+        let max = MAX_CONSUMER_LEASES_PAGE;
+        let total = max + 3;
+        let ids: std::vec::Vec<u64> = (0..total).map(|_| lease_for(&h, &h.consumer)).collect();
+
+        // Walk the whole index with several page sizes, including the clamped
+        // maximum, and check order plus uniqueness on every page.
+        for page_size in [1u32, 7, max, max + 1, u32::MAX] {
+            let mut walked = std::vec::Vec::new();
+            let mut start = 0u32;
+            loop {
+                let page = h.client.get_consumer_leases(&h.consumer, &start, &page_size);
+                let clamped = page_size.min(max);
+                assert!(page.len() <= clamped, "page_size={page_size} start={start}");
+                if page.is_empty() {
+                    break;
+                }
+                let page_vec: std::vec::Vec<u64> = page.iter().collect();
+                // Strictly ascending ids: sorted and no duplicates.
+                assert!(
+                    page_vec.windows(2).all(|w| w[0] < w[1]),
+                    "page not strictly ordered: page_size={page_size} start={start}"
+                );
+                walked.extend(page_vec);
+                start += page.len();
+                if page.len() < clamped {
+                    break;
+                }
+            }
+            assert_eq!(walked, ids, "page_size={page_size}");
+        }
+    }
+
     #[test]
     fn settled_and_revoked_leases_stay_listed() {
         let h = setup();
