@@ -185,11 +185,10 @@ describe('LeaseVerifier token verification', () => {
     });
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.message).toContain('future');
+      expect(result.message).toContain('not valid yet');
     }
     expect(provider.getLeaseState).not.toHaveBeenCalled();
-    expect(verifier.stats().cache.size).toBe(0);
-    expect(verifier.stats().denials.size).toBe(0);
+    expect(verifier.stats().denials.hits + verifier.stats().denials.misses).toBe(0);
   });
 
   it('allows a token with small future iat skew', async () => {

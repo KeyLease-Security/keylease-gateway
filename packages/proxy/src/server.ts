@@ -218,6 +218,18 @@ export interface ProxyOptions {
    * counters and pending-call gauges are rendered in /metrics.
    */
   quotaSink?: { stats(): { flushSuccesses: number; flushFailures: number; pendingCalls: number; pendingLeases: number } } | undefined;
+  /**
+   * When `true`, proxy-generated errors use RFC 9457 `application/problem+json`
+   * bodies with `type`, `title`, `status` and `detail`. Defaults to `false`,
+   * which keeps the historical `{ error, message }` JSON shape.
+   */
+  problemJson?: boolean;
+  /** Alias for `problemJson`. */
+  problemJsonEnabled?: boolean;
+  /** Alias for `problemJson`. */
+  problemDetails?: boolean;
+  /** Alias for `problemJson`. */
+  rfc9457?: boolean;
 }
 
 export const DEFAULT_MAX_IN_FLIGHT = 1024;
@@ -534,12 +546,13 @@ function writeJsonClientError(
   status: number,
   reason: string,
   body: Record<string, unknown>,
+  contentType = 'application/json; charset=utf-8',
 ): void {
   if (!socket.writable) return;
   const payload = JSON.stringify(body);
   socket.write(
     `HTTP/1.1 ${status} ${reason}\r\nContent-Length: ${Buffer.byteLength(payload)}\r\n` +
-      `Content-Type: application/json; charset=utf-8\r\nConnection: close\r\n\r\n${payload}`,
+      `Content-Type: ${contentType}\r\nConnection: close\r\n\r\n${payload}`,
   );
 }
 
@@ -548,32 +561,175 @@ function writeJsonClientError(
  * inbound request timeout a JSON `408 request_timeout` body instead of the
  * generic "Client Timeout" payload.
  */
-export function proxyClientErrorHandler(error: NodeJS.ErrnoException, socket: Socket): void {
+export function proxyClientErrorHandler(
+  error: NodeJS.ErrnoException,
+  socket: Socket,
+  problemJson = false,
+): void {
   if (error.code === 'ECONNRESET' || socket.destroyed) return;
   if (error.code === 'ERR_HTTP_REQUEST_TIMEOUT') {
-    writeJsonClientError(socket, 408, 'Request Timeout', {
-      error: 'request_timeout',
-      message: 'request did not complete within the configured timeout',
-    });
+    writeJsonClientError(
+      socket,
+      408,
+      'Request Timeout',
+      proxyProblemBody(
+        408,
+        'request_timeout',
+        'request did not complete within the configured timeout',
+        problemJson,
+      ),
+      proxyProblemContentType(problemJson),
+    );
     socket.destroy(error);
     return;
   }
   if (error.code === 'HPE_HEADER_OVERFLOW') {
-    writeJsonClientError(socket, 431, 'Request Header Fields Too Large', {
-      error: 'Request Header Fields Too Large',
-      message: 'Exceeded maximum allowed HTTP header size',
-      statusCode: 431,
-    });
+    writeJsonClientError(
+      socket,
+      431,
+      'Request Header Fields Too Large',
+      problemJson
+        ? proxyProblemBody(
+            431,
+            'Request Header Fields Too Large',
+            'Exceeded maximum allowed HTTP header size',
+            true,
+          )
+        : {
+            error: 'Request Header Fields Too Large',
+            message: 'Exceeded maximum allowed HTTP header size',
+            statusCode: 431,
+          },
+      proxyProblemContentType(problemJson),
+    );
     socket.destroy(error);
     return;
   }
-  writeJsonClientError(socket, 400, 'Bad Request', {
-    error: 'Bad Request',
-    message: 'Client Error',
-    statusCode: 400,
-  });
+  writeJsonClientError(
+    socket,
+    400,
+    'Bad Request',
+    problemJson
+      ? proxyProblemBody(400, 'Bad Request', 'Client Error', true)
+      : {
+          error: 'Bad Request',
+          message: 'Client Error',
+          statusCode: 400,
+        },
+    proxyProblemContentType(problemJson),
+  );
   socket.destroy(error);
 }
+
+/** Stable base URI used for RFC 9457 problem type URIs. */
+export const PROBLEM_TYPE_BASE_URI = 'https://keylease.dev/problems';
+export const PROBLEM_TYPE_BASE = PROBLEM_TYPE_BASE_URI;
+export const PROBLEM_TYPE_BASE_URL = PROBLEM_TYPE_BASE_URI;
+export const PROBLEM_BASE_URI = PROBLEM_TYPE_BASE_URI;
+
+/** Converts a proxy error code into a stable, URI-safe slug. */
+export function problemCodeSlug(code: string): string {
+  return String(code)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'error';
+}
+
+/** Maps a proxy error code to its stable RFC 9457 problem type URI. */
+export function problemTypeUri(code: string): string {
+  return `${PROBLEM_TYPE_BASE_URI}/${problemCodeSlug(code)}`;
+}
+export const problemTypeFor = problemTypeUri;
+export const problemType = problemTypeUri;
+export const getProblemType = problemTypeUri;
+export const problemTypeUriForCode = problemTypeUri;
+
+/** Short human-readable titles for known proxy error codes. */
+export const PROXY_PROBLEM_TITLES: Readonly<Record<string, string>> = {
+  missing_token: 'Missing token',
+  invalid_authorization: 'Invalid authorization',
+  invalid_token: 'Invalid token',
+  token_expired: 'Token expired',
+  token_lifetime_exceeded: 'Token lifetime exceeded',
+  token_lease_mismatch: 'Token lease mismatch',
+  lease_not_found: 'Lease not found',
+  verification_unavailable: 'Verification unavailable',
+  lease_inactive: 'Lease inactive',
+  lease_expired: 'Lease expired',
+  consumer_mismatch: 'Consumer mismatch',
+  quota_exhausted: 'Quota exhausted',
+  lease_service_mismatch: 'Lease service mismatch',
+  rate_limited: 'Rate limited',
+  overloaded: 'Overloaded',
+  upgrade_required: 'Upgrade required',
+  upstream_unavailable: 'Upstream unavailable',
+  payload_too_large: 'Payload too large',
+  bad_gateway: 'Bad gateway',
+  gateway_timeout: 'Gateway timeout',
+  request_timeout: 'Request timeout',
+  'Request Header Fields Too Large': 'Request header fields too large',
+  'Bad Request': 'Bad request',
+};
+
+export const PROBLEM_TITLES = PROXY_PROBLEM_TITLES;
+
+/** Builds the RFC 9457 / legacy body for a proxy error. */
+export function proxyProblemBody(
+  status: number,
+  code: string,
+  message: string,
+  problemJson = false,
+): Record<string, unknown> {
+  if (!problemJson) {
+    return { error: code, message };
+  }
+  return {
+    type: problemTypeUri(code),
+    title: PROXY_PROBLEM_TITLES[code] ?? String(code),
+    status,
+    detail: message,
+  };
+}
+export const problemJsonBody = proxyProblemBody;
+export const toProblemJson = proxyProblemBody;
+export const problemBody = proxyProblemBody;
+
+/** Content type for proxy error responses. */
+export function proxyProblemContentType(problemJson = false): string {
+  return problemJson ? 'application/problem+json; charset=utf-8' : 'application/json; charset=utf-8';
+}
+export const problemContentType = proxyProblemContentType;
+
+/** Known proxy error codes mapped to stable problem type URIs. */
+export const PROXY_PROBLEM_TYPES: Record<string, string> = {
+  missing_token: problemTypeUri('missing_token'),
+  invalid_authorization: problemTypeUri('invalid_authorization'),
+  invalid_token: problemTypeUri('invalid_token'),
+  token_expired: problemTypeUri('token_expired'),
+  token_lifetime_exceeded: problemTypeUri('token_lifetime_exceeded'),
+  token_lease_mismatch: problemTypeUri('token_lease_mismatch'),
+  lease_not_found: problemTypeUri('lease_not_found'),
+  verification_unavailable: problemTypeUri('verification_unavailable'),
+  lease_inactive: problemTypeUri('lease_inactive'),
+  lease_expired: problemTypeUri('lease_expired'),
+  consumer_mismatch: problemTypeUri('consumer_mismatch'),
+  quota_exhausted: problemTypeUri('quota_exhausted'),
+  lease_service_mismatch: problemTypeUri('lease_service_mismatch'),
+  rate_limited: problemTypeUri('rate_limited'),
+  overloaded: problemTypeUri('overloaded'),
+  upgrade_required: problemTypeUri('upgrade_required'),
+  upstream_unavailable: problemTypeUri('upstream_unavailable'),
+  payload_too_large: problemTypeUri('payload_too_large'),
+  bad_gateway: problemTypeUri('bad_gateway'),
+  gateway_timeout: problemTypeUri('gateway_timeout'),
+  request_timeout: problemTypeUri('request_timeout'),
+  'Request Header Fields Too Large': problemTypeUri('Request Header Fields Too Large'),
+  'Bad Request': problemTypeUri('Bad Request'),
+};
+export const PROBLEM_TYPES = PROXY_PROBLEM_TYPES;
+export const PROBLEM_TYPE_URIS = PROXY_PROBLEM_TYPES;
+export const PROXY_PROBLEM_TYPE_URIS = PROXY_PROBLEM_TYPES;
 
 /**
  * Builds the proxy server. The caller owns the lifecycle (`listen`/`close`),
@@ -585,6 +741,11 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
   const cors = normalizeCors(options.cors);
   const forwardHeaders = options.forwardHeaders;
   const forwardTraceHeaders = options.forwardTraceHeaders === true;
+  const problemJson =
+    options.problemJson === true ||
+    options.problemJsonEnabled === true ||
+    options.problemDetails === true ||
+    options.rfc9457 === true;
   const circuitBreaker =
     options.circuitBreaker ??
     new CircuitBreaker({
@@ -608,7 +769,7 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     trustProxy: (options.trustProxy ?? false) as boolean,
     requestIdHeader: false,
     genReqId: (req) => resolveRequestId(req.headers[REQUEST_ID_HEADER]),
-    clientErrorHandler: proxyClientErrorHandler,
+    clientErrorHandler: (error, socket) => proxyClientErrorHandler(error, socket, problemJson),
     ...(options.keepAliveTimeoutMs === undefined
       ? {}
       : { keepAliveTimeout: options.keepAliveTimeoutMs }),
@@ -730,13 +891,11 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         ? (error as { statusCode?: number; code?: string; message?: string })
         : null;
     if (err?.statusCode === 413 || err?.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+      const message = err.message ?? 'request body exceeds the configured limit';
       return reply
         .code(413)
-        .type('application/json; charset=utf-8')
-        .send({
-          error: 'payload_too_large',
-          message: err.message ?? 'request body exceeds the configured limit',
-        });
+        .type(proxyProblemContentType(problemJson))
+        .send(proxyProblemBody(413, 'payload_too_large', message, problemJson));
     }
     return reply.send(error);
   });
@@ -754,11 +913,15 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         .code(503)
         .header('cache-control', 'no-store')
         .header('retry-after', '1')
-        .type('application/json; charset=utf-8')
-        .send({
-          error: 'overloaded',
-          message: 'too many in-flight upstream requests; retry shortly',
-        });
+        .type(proxyProblemContentType(problemJson))
+        .send(
+          proxyProblemBody(
+            503,
+            'overloaded',
+            'too many in-flight upstream requests; retry shortly',
+            problemJson,
+          ),
+        );
     }
     // Taken before verification so shed requests are never charged against a lease.
     upstreamSlots += 1;
@@ -780,11 +943,15 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         .code(426)
         .header('connection', 'Upgrade')
         .header('upgrade', 'HTTP/1.1')
-        .type('application/json; charset=utf-8')
-        .send({
-          error: 'upgrade_required',
-          message: 'protocol upgrades (e.g. WebSocket) are not supported by this proxy',
-        });
+        .type(proxyProblemContentType(problemJson))
+        .send(
+          proxyProblemBody(
+            426,
+            'upgrade_required',
+            'protocol upgrades (e.g. WebSocket) are not supported by this proxy',
+            problemJson,
+          ),
+        );
     }
 
     if (!circuitBreaker.canAttempt()) {
@@ -797,11 +964,15 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         .code(503)
         .header('cache-control', 'no-store')
         .header('retry-after', String(circuitBreaker.getRetryAfterSeconds()))
-        .type('application/json; charset=utf-8')
-        .send({
-          error: 'upstream_unavailable',
-          message: 'upstream circuit breaker is open',
-        });
+        .type(proxyProblemContentType(problemJson))
+        .send(
+          proxyProblemBody(
+            503,
+            'upstream_unavailable',
+            'upstream circuit breaker is open',
+            problemJson,
+          ),
+        );
     }
 
     const decision = await verifier.verifyAuthorization(request.headers.authorization);
@@ -815,14 +986,16 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         { reason: decision.reason, url: request.url, requestId: request.id },
         'request denied by lease verifier',
       );
-      const deniedReply = reply.code(decision.status).type('application/json; charset=utf-8');
+      const deniedReply = reply.code(decision.status).type(proxyProblemContentType(problemJson));
       applyNoCacheToErrorReply(deniedReply);
       if (decision.status === 503) {
         deniedReply.header('retry-after', String(verificationRetryAfterSeconds));
       } else if (decision.status === 429 && decision.retryAfter !== undefined) {
         deniedReply.header('retry-after', String(decision.retryAfter));
       }
-      return deniedReply.send({ error: decision.reason, message: decision.message });
+      return deniedReply.send(
+        proxyProblemBody(decision.status, decision.reason, decision.message, problemJson),
+      );
     }
 
     metrics.requestsAllowed += 1;
@@ -941,11 +1114,15 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
         recordOutcome(timedOut ? 'gateway_timeout' : 'bad_gateway');
         return reply
           .code(timedOut ? 504 : 502)
-          .type('application/json; charset=utf-8')
-          .send({
-            error: timedOut ? 'gateway_timeout' : 'bad_gateway',
-            message: timedOut ? 'upstream did not respond in time' : 'upstream is unreachable',
-          });
+          .type(proxyProblemContentType(problemJson))
+          .send(
+            proxyProblemBody(
+              timedOut ? 504 : 502,
+              timedOut ? 'gateway_timeout' : 'bad_gateway',
+              timedOut ? 'upstream did not respond in time' : 'upstream is unreachable',
+              problemJson,
+            ),
+          );
       } finally {
         if (responseHeaderTimer !== undefined) clearTimeout(responseHeaderTimer);
       }
@@ -1005,11 +1182,15 @@ export function buildProxyServer(options: ProxyOptions): FastifyInstance {
     return reply
       .code(503)
       .header('retry-after', String(verificationRetryAfterSeconds))
-      .type('application/json; charset=utf-8')
-      .send({
-        error: 'verification_unavailable',
-        message: 'verifier has no cached, reachable state',
-      });
+      .type(proxyProblemContentType(problemJson))
+      .send(
+        proxyProblemBody(
+          503,
+          'verification_unavailable',
+          'verifier has no cached, reachable state',
+          problemJson,
+        ),
+      );
   });
 
   if (options.metricsEnabled === true) {

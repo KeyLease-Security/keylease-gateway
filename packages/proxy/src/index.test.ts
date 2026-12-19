@@ -164,3 +164,18 @@ describe('resolveConfig CORS allowlists', () => {
     ).toBe(0);
   });
 });
+
+describe('resolveConfig KEYLEASE_PROBLEM_JSON', () => {
+  it('defaults to false', () => {
+    expect(resolveConfig({ KEYLEASE_UPSTREAM_URL: 'https://api.example.com' }).problemJson).toBe(false);
+  });
+
+  it('enables problem+json when true', () => {
+    expect(
+      resolveConfig({
+        KEYLEASE_UPSTREAM_URL: 'https://api.example.com',
+        KEYLEASE_PROBLEM_JSON: 'true',
+      }).problemJson,
+    ).toBe(true);
+  });
+});

@@ -2477,3 +2477,126 @@ describe('quota metrics in /metrics (#215)', () => {
     await app.close();
   });
 });
+
+describe('problem+json error bodies', () => {
+  it('returns application/problem+json when enabled', async () => {
+    const { impl } = stubFetch(() => okJson({ upstream: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/v1/weather' });
+
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    const body = res.json();
+    expect(body.type).toContain('missing_token');
+    expect(body.title).toBe('Missing token');
+    expect(body.status).toBe(401);
+    expect(body.detail).toBeDefined();
+    await app.close();
+  });
+
+  it('keeps the legacy JSON shape by default', async () => {
+    const { impl } = stubFetch(() => okJson({ upstream: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+    });
+
+    const res = await app.inject({ method: 'GET', url: '/v1/weather' });
+
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['content-type']).toContain('application/json');
+    expect(res.json()).toMatchObject({ error: 'missing_token' });
+    await app.close();
+  });
+});
+
+describe('problem+json payload too large', () => {
+  it('returns application/problem+json when enabled', async () => {
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      maxBodyBytes: 10,
+      problemJson: true,
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/upload',
+      headers: { 'content-type': 'application/octet-stream' },
+      payload: Buffer.alloc(11, 'a'),
+    });
+
+    expect(res.statusCode).toBe(413);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    const body = res.json();
+    expect(body.type).toContain('payload_too_large');
+    expect(body.status).toBe(413);
+    await app.close();
+  });
+});
+
+describe('problem+json more errors', () => {
+  it('bad gateway', async () => {
+    const { impl } = stubFetch(() => { throw new Error('ECONNREFUSED'); });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.json().type).toContain('bad_gateway');
+    await app.close();
+  });
+
+  it('gateway timeout', async () => {
+    const { impl } = stubFetch(() => { throw Object.assign(new Error('operation timed out'), { name: 'TimeoutError' }); });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}` },
+    });
+    expect(res.statusCode).toBe(504);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.json().type).toContain('gateway_timeout');
+    await app.close();
+  });
+
+  it('upgrade required', async () => {
+    const { impl } = stubFetch(() => okJson({ ok: true }));
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier: makeVerifier({ getLeaseState: async () => leaseState() }),
+      fetchImpl: impl,
+      problemJson: true,
+    });
+    const res = await app.inject({
+      method: 'GET',
+      url: '/v1/data',
+      headers: { authorization: `Bearer ${mintToken()}`, connection: 'upgrade', upgrade: 'websocket' },
+    });
+    expect(res.statusCode).toBe(426);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+    expect(res.json().type).toContain('upgrade_required');
+    await app.close();
+  });
+});
