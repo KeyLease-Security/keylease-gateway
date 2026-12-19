@@ -40,6 +40,11 @@ import {
   type CompletionsArgs,
 } from './commands/completions.js';
 import {
+  doctorCommand,
+  type DoctorArgs,
+  type DoctorDeps,
+} from './commands/doctor.js';
+import {
   loadConfigFile,
   resolveConfig,
   type KeyleaseConfigFile,
@@ -79,7 +84,8 @@ export type CommandName =
   | 'release'
   | 'whoami'
   | 'sessions'
-  | 'completions';
+  | 'completions'
+  | 'doctor';
 
 export type Invocation =
   | { command: 'help' }
@@ -94,7 +100,8 @@ export type Invocation =
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'sessions'; args: SessionsArgs }
-  | { command: 'completions'; args: CompletionsArgs };
+  | { command: 'completions'; args: CompletionsArgs }
+  | { command: 'doctor'; args: DoctorArgs };
 
 export interface RunDeps {
   acquire?: AcquireDeps;
@@ -107,6 +114,7 @@ export interface RunDeps {
   release?: unknown;
   whoami?: WhoamiDeps;
   sessions?: SessionsDeps;
+  doctor?: DoctorDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
   /** Environment consulted for `KEYLEASE_*` config (default: `process.env`). */
@@ -138,6 +146,7 @@ const OPTION_SPEC = {
   verbose: { type: 'boolean' },
   all: { type: 'boolean' },
   unset: { type: 'boolean' },
+  quiet: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -210,6 +219,7 @@ const KNOWN_COMMANDS = [
   'whoami',
   'sessions',
   'completions',
+  'doctor',
   'help',
   'version',
 ] as const;
@@ -472,6 +482,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           : serviceFrom(values, options),
         file: optionalString(values, 'file') ?? '.env',
         json: values.json === true,
+        ...(values.quiet === true ? { quiet: true } : {}),
         ...(unset ? { unset: true } : {}),
       };
       return { command: 'env', args };
@@ -569,6 +580,16 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         args: { prune: values.prune === true, json: values.json === true },
       };
     }
+    case 'doctor': {
+      ensureNoPositionals(positionals);
+      return {
+        command: 'doctor',
+        args: {
+          ...networkArgs(values),
+          json: values.json === true,
+        },
+      };
+    }
     case 'completions': {
       const shell = positionals[0];
       if (shell === undefined) {
@@ -615,6 +636,7 @@ Usage:
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
   ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} doctor  [--network <name>] [--rpc <url>] [--contract <id>] [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
@@ -628,6 +650,7 @@ Commands:
   release     Release an expired lease to claim the consumer refund
   whoami      Show the resolved network, contract, consumer key and stored leases
   sessions    List locally stored leases or prune expired entries
+  doctor      Check config, session store, RPC reachability and contract existence
   completions Print a bash, zsh or fish completion script
 
 Options:
@@ -700,6 +723,9 @@ function invocationFlags(invocation: Invocation): InvocationFlags {
 
 /** Applies resolved network settings to commands that talk to Soroban RPC. */
 function withResolvedNetwork(invocation: Invocation, resolved: ResolvedConfig): Invocation {
+  // `doctor` resolves its own config so it can tell which settings were
+  // explicitly configured (and therefore whether to run network checks).
+  if (invocation.command === 'doctor') return invocation;
   if (!('args' in invocation) || !('network' in invocation.args)) return invocation;
   return {
     ...invocation,
@@ -800,6 +826,13 @@ export async function run(
         return await whoamiCommand(invocation.args, io, deps.whoami);
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
+      case 'doctor':
+        return await doctorCommand(invocation.args, io, {
+          cwd: deps.cwd,
+          env: deps.environment,
+          config: deps.config,
+          ...deps.doctor,
+        });
       case 'completions':
         return await completionsCommand(invocation.args, io);
     }
@@ -823,5 +856,4 @@ if (entryPoint !== undefined && import.meta.url === pathToFileURL(entryPoint).hr
   void run(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
-}
 }

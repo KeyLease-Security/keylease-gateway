@@ -70,6 +70,12 @@ export interface ProxyEnv {
   KEYLEASE_CACHE_TTL_MS?: string | undefined;
   KEYLEASE_UPSTREAM_TIMEOUT_MS?: string | undefined;
   KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_KEEP_ALIVE_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_REQUEST_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_CORS_ALLOWED_ORIGINS?: string | undefined;
+  KEYLEASE_CORS_ALLOWED_HEADERS?: string | undefined;
+  KEYLEASE_CORS_ALLOW_CREDENTIALS?: string | undefined;
+  KEYLEASE_CORS_MAX_AGE_SECONDS?: string | undefined;
   KEYLEASE_TRUST_PROXY?: string | undefined;
   KEYLEASE_FORWARD_AUTH?: string | undefined;
   KEYLEASE_FORWARD_HEADERS?: string | undefined;
@@ -112,6 +118,10 @@ export interface ResolvedConfig {
   quotaFlushMs: number;
   maxBodyBytes: number;
   maxInFlight: number;
+  /** Fastify keep-alive timeout in milliseconds. */
+  keepAliveTimeoutMs: number;
+  /** Browser CORS policy resolved from `KEYLEASE_CORS_*`. */
+  cors: ResolvedCorsOptions;
   serviceId?: string | undefined;
   rateLimitPerMinute: number;
   circuitBreakerThreshold: number;
@@ -177,13 +187,79 @@ function nonNegativeInt(raw: string | undefined, fallback: number, name: string)
   return value;
 }
 
-function positiveInt(raw: string | undefined, fallback: number, name: string): number {
-  if (raw === undefined) return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new ProxyConfigError(`${name} "${raw}" must be a positive integer`);
+export const CORS_ORIGIN_WILDCARD = '*';
+
+const CORS_HEADER_NAME_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+$/i;
+
+function parseCorsOrigins(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === '') return [CORS_ORIGIN_WILDCARD];
+  const entries = raw
+    .split(',')
+    .map((entry) => entry.trim().replace(/\/+$/, ''))
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0) {
+    throw new ProxyConfigError(
+      `KEYLEASE_CORS_ALLOWED_ORIGINS "${raw}" must be "*" or a comma-separated list of origins`,
+    );
   }
-  return value;
+  const unique = [...new Set(entries)];
+  if (unique.includes(CORS_ORIGIN_WILDCARD)) {
+    if (unique.length > 1) {
+      throw new ProxyConfigError(
+        `KEYLEASE_CORS_ALLOWED_ORIGINS "${raw}" cannot combine "*" with explicit origins`,
+      );
+    }
+    return [CORS_ORIGIN_WILDCARD];
+  }
+  for (const entry of unique) {
+    let parsed: URL;
+    try {
+      parsed = new URL(entry);
+    } catch {
+      throw new ProxyConfigError(
+        `KEYLEASE_CORS_ALLOWED_ORIGINS "${raw}" contains an invalid origin "${entry}"`,
+      );
+    }
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.origin !== entry
+    ) {
+      throw new ProxyConfigError(
+        `KEYLEASE_CORS_ALLOWED_ORIGINS "${raw}" contains an invalid origin "${entry}" (expected scheme://host[:port])`,
+      );
+    }
+  }
+  return unique;
+}
+
+function parseCorsHeaders(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === '') return [...DEFAULT_CORS_ALLOWED_HEADERS];
+  const entries = raw
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+  if (entries.length === 0) {
+    throw new ProxyConfigError(
+      `KEYLEASE_CORS_ALLOWED_HEADERS "${raw}" must be "*" or a comma-separated list of header names`,
+    );
+  }
+  const unique = [...new Set(entries)];
+  if (unique.includes(CORS_ORIGIN_WILDCARD)) {
+    if (unique.length > 1) {
+      throw new ProxyConfigError(
+        `KEYLEASE_CORS_ALLOWED_HEADERS "${raw}" cannot combine "*" with explicit header names`,
+      );
+    }
+    return [CORS_ORIGIN_WILDCARD];
+  }
+  for (const entry of unique) {
+    if (!CORS_HEADER_NAME_RE.test(entry)) {
+      throw new ProxyConfigError(
+        `KEYLEASE_CORS_ALLOWED_HEADERS "${raw}" contains an invalid header name "${entry}"`,
+      );
+    }
+  }
+  return unique;
 }
 
 function parseTrustProxy(raw: string | undefined): boolean | number | string[] {
@@ -319,11 +395,9 @@ export function resolveConfig(env: ProxyEnv): ResolvedConfig {
     host: env.HOST ?? '0.0.0.0',
     port,
     cacheTtlMs,
-    requestTimeoutMs: nonNegativeInt(
-      env.KEYLEASE_UPSTREAM_TIMEOUT_MS,
-      DEFAULT_REQUEST_TIMEOUT_MS,
-      'KEYLEASE_UPSTREAM_TIMEOUT_MS',
-    ),
+    requestTimeoutMs,
+    keepAliveTimeoutMs,
+    cors,
     responseHeaderTimeoutMs: nonNegativeInt(
       env.KEYLEASE_RESPONSE_HEADER_TIMEOUT_MS,
       DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
@@ -500,6 +574,9 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     metricsEnabled: config.metricsEnabled,
     requestTimeoutMs: config.requestTimeoutMs,
     responseHeaderTimeoutMs: config.responseHeaderTimeoutMs,
+    keepAliveTimeoutMs: config.keepAliveTimeoutMs,
+    incomingRequestTimeoutMs: config.requestTimeoutMs,
+    cors: config.cors,
     maxBodyBytes: config.maxBodyBytes,
     maxInFlight: config.maxInFlight,
     circuitBreakerThreshold: config.circuitBreakerThreshold,

@@ -2,8 +2,6 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import {
   CliError,
-  closestSuggestions,
-  editDistance,
   parseArgv,
   renderHelp,
   run,

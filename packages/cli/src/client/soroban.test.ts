@@ -1,4 +1,4 @@
-import { Account, BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
+import { BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,

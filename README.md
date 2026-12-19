@@ -352,6 +352,7 @@ remains parseable; success JSON is written to stdout.
 | `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
 | `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
+| `keylease doctor [--network <name>] [--rpc <url>] [--contract <id>] [--json]` | Checks config resolution and session-store health offline; when a network setting is explicitly configured, also checks Soroban RPC reachability and contract existence. Exits 1 if any check fails |
 | `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Settles multiple expired/exhausted leases |
 | `keylease revoke --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Revokes multiple leases and refunds unused calls |
 | `keylease help` · `keylease --version` | Help / version |
@@ -385,6 +386,17 @@ RPC method with its duration, and every transaction-polling attempt. stdout is
 unchanged, so `--json` output stays parseable. Secret seeds are never logged,
 session tokens are redacted, and RPC URLs are reduced to their origin so API
 keys in the path or query string are not printed.
+
+#### Diagnostics with `keylease doctor`
+
+`keylease doctor` prints one `PASS`/`FAIL` line per check and exits `1` if any
+check fails. Offline checks (`config` resolution and session-store health)
+always run. Network checks (`rpc` reachability and `contract` existence) are
+added only when a network setting is explicitly configured through a flag,
+`KEYLEASE_*` environment variable, or `.keyleaserc.json`.
+
+With `--json`, the command writes `{ "checks": [{ "name": "config", "ok": true,
+"detail": "…" }] }` to stdout and still uses exit code `1` on a failed check.
 
 #### Error responses with `--json`
 
@@ -982,11 +994,15 @@ guaranteeing `payable + refund == price_paid`.
 | `KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS` | no | `30000` | Circuit breaker cooldown in milliseconds before probing upstream recovery (half-open state) |
 | `KEYLEASE_FORWARD_AUTH` | no | `false` | Forward the caller's bearer token upstream |
 | `KEYLEASE_FORWARD_HEADERS` | no | (empty) | Comma-separated additional request header names to forward upstream beyond the default allowlist |
-| `KEYLEASE_METRICS_ENABLED` | no | `false` | Expose Prometheus metrics on `/metrics` |
+| `KEYLEASE_METRICS_ENABLED` | no | `false` | Expose Prometheus metrics on `/metrics`; see [Proxy reference](docs/proxy-reference.md#prometheus-metrics) |
 | `KEYLEASE_SHUTDOWN_TIMEOUT_MS` | no | `10000` | Graceful shutdown drain timeout in milliseconds |
 | `PORT` / `HOST` | no | `8080` / `0.0.0.0` | Listen address |
 
 The on-chain quota sink tracks at most 10,000 distinct leases in its pending batch by default. It flushes pending calls early when that bound is reached.
+
+Metrics are disabled by default. Enabling `KEYLEASE_METRICS_ENABLED=true` exposes
+the Prometheus endpoint documented in [docs/proxy-reference.md](./docs/proxy-reference.md),
+including every metric name, label and histogram bucket plus a scrape example.
 
 ### Responses
 

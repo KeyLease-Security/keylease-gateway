@@ -86,8 +86,6 @@ function assertShape(value: unknown, schema: JsonSchema, path = '$'): void {
     expect(value, path).not.toBeNull();
     expect(typeof value, path).toBe('object');
     expect(Array.isArray(value), path).toBe(false);
-  } else if (Array.isArray(schema)) {
-    expect(typeof value, path).toBe(schema[0] === 'string' ? 'string' : typeof value);
   } else if (typeof schema === 'object') {
     expect(value, path).not.toBeNull();
     expect(typeof value, path).toBe('object');

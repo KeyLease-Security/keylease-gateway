@@ -6,6 +6,7 @@ import type { LeaseState } from '@keylease/cli/soroban';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildProxyServer,
+  CircuitBreaker,
   buildUpstreamHeaders,
   copyResponseHeaders,
   DEFAULT_RESPONSE_HEADER_TIMEOUT_MS,
@@ -1827,6 +1828,73 @@ describe('buildUpstreamHeaders property test (request-smuggling vectors)', () =>
   });
 });
 
+describe('CircuitBreaker transitions', () => {
+  it('walks closed -> open -> half-open -> closed with one probe at a time', () => {
+    let now = 0;
+    const breaker = new CircuitBreaker({ threshold: 2, cooldownMs: 5_000, clock: () => now });
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.canAttempt()).toBe(true);
+
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.consecutiveFailureCount).toBe(1);
+
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('open');
+    expect(breaker.consecutiveFailureCount).toBe(2);
+    expect(breaker.canAttempt()).toBe(false);
+    expect(breaker.getRetryAfterSeconds()).toBe(5);
+
+    now = 4_999;
+    expect(breaker.currentState()).toBe('open');
+    expect(breaker.canAttempt()).toBe(false);
+
+    now = 5_000;
+    expect(breaker.currentState()).toBe('half-open');
+    expect(breaker.canAttempt()).toBe(true); // the single probe slot
+    expect(breaker.canAttempt()).toBe(false); // no concurrent probes
+
+    breaker.recordSuccess();
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.canAttempt()).toBe(true);
+    expect(breaker.consecutiveFailureCount).toBe(0);
+  });
+
+  it('re-opens on a failed half-open probe with a fresh cooldown', () => {
+    let now = 0;
+    const breaker = new CircuitBreaker({ threshold: 1, cooldownMs: 5_000, clock: () => now });
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('open');
+
+    now = 6_000;
+    expect(breaker.currentState()).toBe('half-open');
+    expect(breaker.canAttempt()).toBe(true);
+    breaker.recordFailure();
+    expect(breaker.currentState()).toBe('open');
+    expect(breaker.canAttempt()).toBe(false);
+    expect(breaker.getRetryAfterSeconds()).toBe(5);
+
+    now = 10_999;
+    expect(breaker.currentState()).toBe('open');
+    now = 11_000;
+    expect(breaker.currentState()).toBe('half-open');
+    expect(breaker.canAttempt()).toBe(true);
+    breaker.recordSuccess();
+    expect(breaker.currentState()).toBe('closed');
+  });
+
+  it('stays closed when the threshold is disabled', () => {
+    let now = 0;
+    const breaker = new CircuitBreaker({ threshold: 0, clock: () => now });
+    for (let i = 0; i < 10; i += 1) breaker.recordFailure();
+    expect(breaker.currentState()).toBe('closed');
+    expect(breaker.canAttempt()).toBe(true);
+    breaker.recordSuccess();
+    now = 1_000;
+    expect(breaker.currentState()).toBe('closed');
+  });
+});
+
 describe('upstream circuit breaker', () => {
   it('opens circuit at failure threshold and fails fast with 503 without consuming quota', async () => {
     let now = NOW * 1000;
@@ -1971,6 +2039,68 @@ describe('upstream circuit breaker', () => {
       headers: { authorization: `Bearer ${token}` },
     });
     expect(res4.statusCode).toBe(503);
+
+    await app.close();
+  });
+
+  it('admits only one half-open probe and fails concurrent requests fast without charging quota', async () => {
+    let now = NOW * 1000;
+    const clock = () => now;
+
+    let fail = true;
+    let hold = false;
+    let release!: (response: Response) => void;
+    const { impl, calls } = stubFetch(() => {
+      if (fail) throw new Error('ECONNREFUSED');
+      if (hold) {
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      }
+      return okJson({ ok: true });
+    });
+
+    const verifier = new LeaseVerifier({
+      provider: { getLeaseState: async () => leaseState({ callsLimit: 10 }) },
+      clock,
+    });
+    const app = buildProxyServer({
+      upstream: 'https://api.example.com',
+      verifier,
+      fetchImpl: impl,
+      circuitBreakerThreshold: 1,
+      circuitBreakerCooldownMs: 5_000,
+      clock,
+    });
+    const token = mintToken();
+    const headers = { authorization: `Bearer ${token}` };
+
+    // Open the circuit.
+    expect((await app.inject({ method: 'GET', url: '/v1/data', headers })).statusCode).toBe(502);
+    expect((await app.inject({ method: 'GET', url: '/v1/data', headers })).statusCode).toBe(503);
+    expect(calls).toHaveLength(1);
+
+    // Cooldown elapses -> half-open; upstream recovered but the probe is held open.
+    now += 6_000;
+    fail = false;
+    hold = true;
+    const probePromise = app.inject({ method: 'GET', url: '/v1/data', headers });
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+
+    const denied = await app.inject({ method: 'GET', url: '/v1/data', headers });
+    expect(denied.statusCode).toBe(503);
+    expect(denied.headers['retry-after']).toBe('1');
+    expect(denied.json()).toMatchObject({ error: 'upstream_unavailable' });
+    expect(calls).toHaveLength(2);
+    expect(verifier.localCalls('lease-1')).toBe(2); // failed request + probe only
+
+    // The probe succeeds and closes the circuit; normal traffic resumes.
+    hold = false;
+    release(okJson({ ok: true }));
+    expect((await probePromise).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/v1/data', headers })).statusCode).toBe(200);
+    expect(calls).toHaveLength(3);
+    expect(verifier.localCalls('lease-1')).toBe(3);
 
     await app.close();
   });

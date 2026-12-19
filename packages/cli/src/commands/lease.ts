@@ -58,6 +58,8 @@ export interface EnvArgs {
   lease?: string;
   /** Remove the KeyLease-managed keys from `file` instead of writing them. */
   unset?: boolean;
+  /** Suppress the "unchanged" success line (still printed in `--json` mode). */
+  quiet?: boolean;
 }
 
 export interface QuoteArgs extends NetworkArgs {
@@ -481,7 +483,10 @@ export function parseConsumerSecret(secret: string): Keypair {
   }
 }
 
-function defaultCreateClient(args: AcquireArgs): Pick<SorobanClient, 'createLease' | 'quote'> {
+function defaultCreateClient(
+  args: AcquireArgs,
+  logger?: Logger,
+): Pick<SorobanClient, 'createLease' | 'quote'> & Partial<Pick<SorobanClient, 'getLeaseState'>> {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
@@ -603,15 +608,6 @@ export async function acquireCommand(
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
   const client = createClient(args);
-  const quotedPricePaid = await client.quote(args.service, args.calls);
-  if (
-    !Number.isSafeInteger(quotedPricePaid) ||
-    quotedPricePaid <= 0 ||
-    quotedPricePaid % args.calls !== 0
-  ) {
-    throw new Error(`contract returned an invalid lease quote: ${quotedPricePaid}`);
-  }
-  const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
 
   if (args.dryRun) {
     const consumer = args.secret === undefined ? undefined : parseConsumerSecret(args.secret);
@@ -966,5 +962,4 @@ export async function quoteCommand(
   io.out(`  price  : ${price} (token smallest units)`);
   io.out(`  amount : ${formatTokenAmount(price)}`);
   return 0;
-}
 }
