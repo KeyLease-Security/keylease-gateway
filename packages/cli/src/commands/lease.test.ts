@@ -1599,3 +1599,107 @@ describe('env file targeting and idempotent writes', () => {
     expect(out).toEqual([]);
   });
 });
+
+
+describe('mergeEnv with export', () => {
+  it('prefixes new assignments with export', () => {
+    expect(mergeEnv('', { A: '1', B: 'two words' }, { export: true })).toBe(
+      'export A=1\nexport B="two words"\n',
+    );
+  });
+
+  it('rewrites existing bare assignments with export and keeps comments', () => {
+    const existing = ['OTHER=keep', 'A=old # note', ''].join('\n');
+    expect(mergeEnv(existing, { A: 'new' }, { export: true })).toBe(
+      'OTHER=keep\nexport A=new # note\n',
+    );
+  });
+
+  it('collapses mixed prefixes into one exported assignment', () => {
+    const existing = ['export A=old', 'A=duplicate', ''].join('\n');
+    expect(mergeEnv(existing, { A: 'new' }, { export: true })).toBe('export A=new\n');
+  });
+
+  it('keeps existing export prefixes when --export is absent', () => {
+    const existing = ['export A=old', 'B=old', ''].join('\n');
+    expect(mergeEnv(existing, { A: 'new', B: 'new' })).toBe('export A=new\nB=new\n');
+  });
+});
+
+describe('envCommand with export', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'keylease-env-export-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('writes export lines and merges them into an existing file', async () => {
+    const target = join(dir, '.env');
+    await writeFile(target, 'OTHER=keep\nKEYLEASE_SERVICE=old\n', { mode: 0o600 });
+    const leaseSession = session();
+    const { io } = captureIo();
+
+    const code = await envCommand(
+      { service: leaseSession.service, file: target, json: false, export: true },
+      io,
+      { store: memoryStore({ [leaseSession.service]: [leaseSession] }), now: () => NOW_MS },
+    );
+
+    expect(code).toBe(0);
+    const text = await readFile(target, 'utf8');
+    expect(text).toContain('OTHER=keep\n');
+    expect(text).toContain(`export KEYLEASE_SERVICE=${leaseSession.service}\n`);
+    expect(text).toContain(`export KEYLEASE_LEASE_ID=${leaseSession.leaseId}\n`);
+    expect(text).toContain(`export KEYLEASE_SESSION_TOKEN=${leaseSession.token}\n`);
+    expect(text).not.toContain('\nKEYLEASE_SERVICE=');
+    for (const key of ENV_MANAGED_KEYS) {
+      expect(text).toContain(`export ${key}=`);
+    }
+  });
+
+  it('stays compatible with --unset after writing export lines', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    const store = memoryStore({ [leaseSession.service]: [leaseSession] });
+    const { io } = captureIo();
+
+    expect(
+      await envCommand(
+        { service: leaseSession.service, file: target, json: false, export: true },
+        io,
+        { store, now: () => NOW_MS },
+      ),
+    ).toBe(0);
+    expect(await readFile(target, 'utf8')).toContain('export KEYLEASE_SESSION_TOKEN=');
+
+    expect(
+      await envCommand(
+        { service: '', file: target, json: false, unset: true, export: true },
+        io,
+      ),
+    ).toBe(0);
+    expect(await readFile(target, 'utf8')).not.toContain('KEYLEASE_');
+  });
+
+  it('keeps JSON output unchanged when exporting', async () => {
+    const target = join(dir, '.env');
+    const leaseSession = session();
+    const { io, out } = captureIo();
+
+    expect(
+      await envCommand(
+        { service: leaseSession.service, file: target, json: true, export: true },
+        io,
+        {
+          store: memoryStore({ [leaseSession.service]: [leaseSession] }),
+          now: () => NOW_MS,
+        },
+      ),
+    ).toBe(0);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({ file: target, changed: true });
+  });
+});

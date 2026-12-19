@@ -27,7 +27,14 @@ import {
   type UseCallArgs,
   type UseCallDeps,
 } from './commands/lifecycle.js';
-import { whoamiCommand, type WhoamiArgs, type WhoamiDeps } from './commands/config.js';
+import {
+  configCommand,
+  whoamiCommand,
+  type ConfigArgs,
+  type ConfigCommandDeps,
+  type WhoamiArgs,
+  type WhoamiDeps,
+} from './commands/config.js';
 import {
   sessionsCommand,
   type SessionsArgs,
@@ -78,6 +85,7 @@ export type CommandName =
   | 'use-call'
   | 'release'
   | 'whoami'
+  | 'config'
   | 'sessions'
   | 'completions';
 
@@ -93,6 +101,7 @@ export type Invocation =
   | { command: 'use-call'; args: UseCallArgs }
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
+  | { command: 'config'; args: ConfigArgs }
   | { command: 'sessions'; args: SessionsArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
@@ -106,6 +115,7 @@ export interface RunDeps {
   'use-call'?: UseCallDeps;
   release?: unknown;
   whoami?: WhoamiDeps;
+  configCommand?: ConfigCommandDeps;
   sessions?: SessionsDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
@@ -139,6 +149,9 @@ const OPTION_SPEC = {
   quiet: { type: 'boolean' },
   all: { type: 'boolean' },
   unset: { type: 'boolean' },
+  export: { type: 'boolean' },
+  yes: { type: 'boolean' },
+  force: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -209,6 +222,7 @@ const KNOWN_COMMANDS = [
   'use-call',
   'release',
   'whoami',
+  'config',
   'sessions',
   'completions',
   'help',
@@ -475,6 +489,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         json: values.json === true,
         ...(values.quiet === true ? { quiet: true } : {}),
         ...(unset ? { unset: true } : {}),
+        ...(values.export === true ? { export: true } : {}),
       };
       return { command: 'env', args };
     }
@@ -513,6 +528,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           lease: requireLeaseIds(values),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(values.yes === true ? { yes: true } : {}),
         },
       };
     }
@@ -525,6 +541,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           lease: requireLeaseIds(values),
           secret: requireString(values, 'secret'),
           json: values.json === true,
+          ...(values.yes === true ? { yes: true } : {}),
         },
       };
     }
@@ -564,6 +581,52 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         },
       };
     }
+    case 'config': {
+      const action = positionals[0];
+      if (action === undefined) {
+        throw new CliError(
+          'config requires a subcommand (supported: show, init)',
+          'missing_option',
+        );
+      }
+      if (positionals.length > 1) {
+        throw new CliError(`unexpected argument "${positionals[1]}"`, 'unexpected_argument');
+      }
+      if (action === 'show') {
+        if (values.force === true) {
+          throw new CliError('--force is only valid with "config init"', 'invalid_option');
+        }
+        return {
+          command: 'config',
+          args: {
+            action: 'show',
+            ...networkArgs(values),
+            service: optionalString(values, 'service'),
+            json: values.json === true,
+            force: false,
+          },
+        };
+      }
+      if (action === 'init') {
+        if (values.json === true) {
+          throw new CliError('--json is only valid with "config show"', 'invalid_option');
+        }
+        return {
+          command: 'config',
+          args: {
+            action: 'init',
+            ...networkArgs(values),
+            service: optionalString(values, 'service'),
+            json: false,
+            force: values.force === true,
+          },
+        };
+      }
+      throw new CliError(
+        `unknown config subcommand "${action}" (expected show or init)`,
+        'unknown_command',
+      );
+    }
     case 'sessions': {
       ensureNoPositionals(positionals);
       return {
@@ -595,7 +658,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         : [...KNOWN_COMMANDS, ...knownOptionNames()];
       const suggestions = closestSuggestions(rawCommand, candidates);
       throw new CliError(
-        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions or completions)` +
+        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, config, sessions or completions)` +
           formatSuggestion(suggestions),
         'unknown_command',
       );
@@ -608,14 +671,16 @@ export function renderHelp(): string {
 
 Usage:
   ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>]
-  ${CLI_NAME} env     --service <id> [--file <path>]
+  ${CLI_NAME} env     --service <id> [--file <path>] [--export]
   ${CLI_NAME} env     --unset [--file <path>]
   ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
-  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
-  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
+  ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
+  ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>] [--yes]
   ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key> [--json]
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
+  ${CLI_NAME} config  show [--json]
+  ${CLI_NAME} config  init [--force]
   ${CLI_NAME} sessions [--prune] [--json]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
@@ -629,6 +694,7 @@ Commands:
   use-call    Commit served calls on chain as the registered gateway
   release     Release an expired lease to claim the consumer refund
   whoami      Show the resolved network, contract, consumer key and stored leases
+  config      Show resolved configuration or write a starter .keyleaserc.json
   sessions    List locally stored leases or prune expired entries
   completions Print a bash, zsh or fish completion script
 
@@ -648,6 +714,9 @@ Options:
   --all                Summarise usage of every stored unexpired lease (for "status")
   --file <path>        Target env file for "env" (default: .env)
   --unset              Remove the KeyLease session keys from the env file (for "env")
+  --export             Write export KEY=value assignments (for "env")
+  --yes                Skip the confirmation prompt (for "settle" and "revoke")
+  --force              Overwrite an existing .keyleaserc.json (for "config init")
   --network <name>     testnet | mainnet | local (default: testnet)
   --rpc <url>          Soroban RPC endpoint override
   --contract <id>      keylease-core contract id override
@@ -740,17 +809,21 @@ export async function run(
   const io: CliIo = quiet ? { out: () => undefined, err: (line) => baseIo.err(line) } : baseIo;
 
   let invocation: Invocation;
+  let environment: Record<string, string | undefined> = deps.environment ?? process.env;
+  let configFile: KeyleaseConfigFile | undefined = deps.config;
+  let explicitFlags: InvocationFlags = {};
   try {
     if (isMetaInvocation(argv)) {
       invocation = parseArgv(argv);
     } else {
-      const env = deps.environment ?? process.env;
-      const file = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
-      const defaults = resolveConfig({ env, file });
+      environment = deps.environment ?? process.env;
+      configFile = deps.config ?? (await loadConfigFile(deps.cwd ?? process.cwd()));
+      const defaults = resolveConfig({ env: environment, file: configFile });
       const parsed = parseArgv(argv, { defaultService: defaults.service });
+      explicitFlags = invocationFlags(parsed);
       invocation = withResolvedNetwork(
         parsed,
-        resolveConfig({ flags: invocationFlags(parsed), env, file }),
+        resolveConfig({ flags: explicitFlags, env: environment, file: configFile }),
       );
     }
   } catch (error) {
@@ -800,6 +873,14 @@ export async function run(
         );
       case 'whoami':
         return await whoamiCommand(invocation.args, io, deps.whoami);
+      case 'config':
+        return await configCommand(invocation.args, io, {
+          ...deps.configCommand,
+          environment,
+          file: configFile,
+          flags: explicitFlags,
+          cwd: deps.cwd,
+        });
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
       case 'completions':

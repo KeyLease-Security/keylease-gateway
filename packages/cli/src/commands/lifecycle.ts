@@ -9,6 +9,7 @@
  *   refunded the remainder.
  * * `revoke` is consumer-authorised and returns the unused calls immediately.
  */
+import { createInterface } from 'node:readline';
 import type { Keypair } from '@stellar/stellar-sdk';
 import { ContractCallError, LeaseNotFoundError, SorobanClient, type LeaseState } from '../client/soroban.js';
 import { parseConsumerSecret, type NetworkArgs, type TransactionArgs } from './lease.js';
@@ -20,12 +21,16 @@ export interface SettleArgs extends TransactionArgs {
   lease: string | string[];
   secret: string;
   json: boolean;
+  /** Skip the interactive confirmation prompt. */
+  yes?: boolean;
 }
 
 export interface RevokeArgs extends TransactionArgs {
   lease: string | string[];
   secret: string;
   json: boolean;
+  /** Skip the interactive confirmation prompt. */
+  yes?: boolean;
 }
 
 export interface UseCallArgs extends NetworkArgs {
@@ -41,8 +46,24 @@ export interface ReleaseArgs extends NetworkArgs {
   json: boolean;
 }
 
-export interface SettleDeps {
-  createClient?: (args: SettleArgs) => Pick<SorobanClient, 'settle'>;
+export interface ConfirmRequest {
+  action: 'settle' | 'revoke';
+  leaseId: string;
+  service: string | undefined;
+}
+
+export interface LifecycleConfirmationDeps {
+  /** Whether stdin and stdout are TTYs (default: both `process.*.isTTY`). */
+  isInteractive?: () => boolean;
+  /** Reads the raw answer to a yes/no question; injected in tests. */
+  ask?: (question: string) => Promise<string>;
+  /** Resolves the service name shown in the prompt; injected in tests. */
+  lookupService?: (leaseId: string) => Promise<string | undefined>;
+}
+
+export interface SettleDeps extends LifecycleConfirmationDeps {
+  createClient?: (args: SettleArgs) => Pick<SorobanClient, 'settle'> &
+    Partial<Pick<SorobanClient, 'getLeaseState'>>;
   readSecretFromStdin?: () => Promise<string>;
   /** `--verbose` diagnostics for the default Soroban client. */
   logger?: Logger;
@@ -52,8 +73,9 @@ export interface UseCallDeps {
   createClient?: (args: UseCallArgs) => Pick<SorobanClient, 'useCalls'>;
 }
 
-export interface RevokeDeps {
-  createClient?: (args: RevokeArgs) => Pick<SorobanClient, 'revoke'>;
+export interface RevokeDeps extends LifecycleConfirmationDeps {
+  createClient?: (args: RevokeArgs) => Pick<SorobanClient, 'revoke'> &
+    Partial<Pick<SorobanClient, 'getLeaseState'>>;
   readSecretFromStdin?: () => Promise<string>;
   /** `--verbose` diagnostics for the default Soroban client. */
   logger?: Logger;
@@ -99,6 +121,7 @@ type LeaseResult =
   | { leaseId: string; status: 'settled'; lease: LeaseState }
   | { leaseId: string; status: 'revoked'; lease: LeaseState }
   | { leaseId: string; status: 'already_settled'; message: string }
+  | { leaseId: string; status: 'cancelled' }
   | { leaseId: string; status: 'failed'; error: string };
 
 function normalizeLeaseIds(leases: string | string[]): string[] {
@@ -133,6 +156,9 @@ function renderBatchResults(results: LeaseResult[], io: CliIo, json: boolean): v
     if (result.status === 'already_settled') {
       return [result.leaseId, result.status, '-', '-', result.message];
     }
+    if (result.status === 'cancelled') {
+      return [result.leaseId, result.status, '-', '-', 'declined by user'];
+    }
     return [result.leaseId, result.status, '-', '-', result.error];
   });
   const widths = headers.map((header, index) =>
@@ -149,6 +175,46 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function defaultIsInteractive(): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+async function defaultAsk(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return await new Promise<string>((resolve) => rl.question(question, resolve));
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Asks before moving escrow. Scripted runs (`--yes`) and non-TTY invocations
+ * proceed without a prompt; an interactive terminal must answer `y` or `yes`.
+ */
+export async function confirmLifecycleAction(
+  request: ConfirmRequest,
+  deps: LifecycleConfirmationDeps = {},
+  lookupService: () => Promise<string | undefined> = async () => undefined,
+): Promise<boolean> {
+  const interactive = deps.isInteractive ? deps.isInteractive() : defaultIsInteractive();
+  if (!interactive) return true;
+
+  let service = request.service;
+  if (service === undefined) {
+    try {
+      service = await lookupService();
+    } catch {
+      service = undefined;
+    }
+  }
+
+  const verb = request.action === 'settle' ? 'Settle' : 'Revoke';
+  const question = `${verb} lease ${request.leaseId} (service: ${service ?? 'unknown'})? [y/N] `;
+  const answer = await (deps.ask ?? defaultAsk)(question);
+  return /^(y|yes)$/i.test(answer.trim());
+}
+
 async function runLifecycleBatch(
   action: 'settled' | 'revoked',
   args: SettleArgs | RevokeArgs,
@@ -156,10 +222,24 @@ async function runLifecycleBatch(
   signer: Keypair,
   io: CliIo,
   invoke: (leaseId: string, signer: Keypair) => Promise<LeaseState>,
+  deps: LifecycleConfirmationDeps,
+  lookupService: (leaseId: string) => Promise<string | undefined>,
 ): Promise<number> {
   const results: LeaseResult[] = [];
 
   for (const leaseId of leaseIds) {
+    if (args.yes !== true) {
+      const approved = await confirmLifecycleAction(
+        { action: action === 'settled' ? 'settle' : 'revoke', leaseId, service: undefined },
+        deps,
+        () => lookupService(leaseId),
+      );
+      if (!approved) {
+        results.push({ leaseId, status: 'cancelled' });
+        continue;
+      }
+    }
+
     try {
       const lease = await invoke(leaseId, signer);
       results.push({ leaseId, status: action, lease });
@@ -261,9 +341,28 @@ export async function settleCommand(
 ): Promise<number> {
   const leaseIds = normalizeLeaseIds(args.lease);
   const signer = parseConsumerSecret(args.secret);
-  const client = deps.createClient ? deps.createClient(args) : defaultClient(args, deps.logger);
-  return runLifecycleBatch('settled', args, leaseIds, signer, io, (leaseId, signer) =>
-    client.settle(leaseId, signer),
+  const client: Pick<SorobanClient, 'settle'> &
+    Partial<Pick<SorobanClient, 'getLeaseState'>> = deps.createClient
+    ? deps.createClient(args)
+    : defaultClient(args, deps.logger);
+  const lookupService = async (leaseId: string): Promise<string | undefined> => {
+    if (deps.lookupService) return deps.lookupService(leaseId);
+    if (!client.getLeaseState) return undefined;
+    try {
+      return (await client.getLeaseState(leaseId)).service;
+    } catch {
+      return undefined;
+    }
+  };
+  return runLifecycleBatch(
+    'settled',
+    args,
+    leaseIds,
+    signer,
+    io,
+    (leaseId, signer) => client.settle(leaseId, signer),
+    deps,
+    lookupService,
   );
 }
 
@@ -275,9 +374,28 @@ export async function revokeCommand(
 ): Promise<number> {
   const leaseIds = normalizeLeaseIds(args.lease);
   const signer = parseConsumerSecret(args.secret);
-  const client = deps.createClient ? deps.createClient(args) : defaultClient(args, deps.logger);
-  return runLifecycleBatch('revoked', args, leaseIds, signer, io, (leaseId, signer) =>
-    client.revoke(leaseId, signer),
+  const client: Pick<SorobanClient, 'revoke'> &
+    Partial<Pick<SorobanClient, 'getLeaseState'>> = deps.createClient
+    ? deps.createClient(args)
+    : defaultClient(args, deps.logger);
+  const lookupService = async (leaseId: string): Promise<string | undefined> => {
+    if (deps.lookupService) return deps.lookupService(leaseId);
+    if (!client.getLeaseState) return undefined;
+    try {
+      return (await client.getLeaseState(leaseId)).service;
+    } catch {
+      return undefined;
+    }
+  };
+  return runLifecycleBatch(
+    'revoked',
+    args,
+    leaseIds,
+    signer,
+    io,
+    (leaseId, signer) => client.revoke(leaseId, signer),
+    deps,
+    lookupService,
   );
 }
 

@@ -458,7 +458,7 @@ describe('parseArgv', () => {
           '1',
           '--secret',
           SECRET,
-          '--force',
+          '--bogus',
         ]),
       'parse_error',
     );
@@ -1102,5 +1102,77 @@ describe('--verbose', () => {
     const logged = [...lines, ...err].join('\n');
     expect(logged).not.toContain(SECRET);
     expect(logged).not.toContain('api-key');
+  });
+});
+
+
+describe('CLI enhancements', () => {
+  it('parses env --export for writing and unsetting', () => {
+    expect(parseArgv(['env', '--service', 'weather-api', '--export'])).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false, export: true },
+    });
+    expect(parseArgv(['env', '--unset', '--export', '--file', 'app.env'])).toEqual({
+      command: 'env',
+      args: { service: '', file: 'app.env', json: false, unset: true, export: true },
+    });
+    expect(parseArgv(['env', '--service', 'weather-api'])).toEqual({
+      command: 'env',
+      args: { service: 'weather-api', file: '.env', json: false },
+    });
+  });
+
+  it('parses --yes for settle and revoke', () => {
+    expect(parseArgv(['settle', '--lease', '42', '--secret', SECRET, '--yes'])).toMatchObject({
+      command: 'settle',
+      args: { lease: ['42'], secret: SECRET, json: false, yes: true },
+    });
+    expect(parseArgv(['revoke', '--lease', '42', '--secret', SECRET, '--yes'])).toMatchObject({
+      command: 'revoke',
+      args: { lease: ['42'], secret: SECRET, json: false, yes: true },
+    });
+    const withoutYes = parseArgv(['settle', '--lease', '42', '--secret', SECRET]);
+    expect(withoutYes.command).toBe('settle');
+    expect(withoutYes).not.toHaveProperty('args.yes');
+  });
+
+  it('parses config show and config init', () => {
+    expect(parseArgv(['config', 'show'])).toEqual({
+      command: 'config',
+      args: {
+        action: 'show',
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+        service: undefined,
+        json: false,
+        force: false,
+      },
+    });
+    expect(parseArgv(['config', 'show', '--json', '--network', 'local'])).toMatchObject({
+      command: 'config',
+      args: { action: 'show', json: true, network: 'local', force: false },
+    });
+    expect(
+      parseArgv(['config', 'init', '--force', '--service', 'weather-api', '--network', 'mainnet']),
+    ).toMatchObject({
+      command: 'config',
+      args: { action: 'init', force: true, service: 'weather-api', network: 'mainnet' },
+    });
+  });
+
+  it('rejects incomplete or conflicting config invocations', () => {
+    expectCliError(() => parseArgv(['config']), 'missing_option');
+    expectCliError(() => parseArgv(['config', 'show', '--force']), 'invalid_option');
+    expectCliError(() => parseArgv(['config', 'init', '--json']), 'invalid_option');
+    expectCliError(() => parseArgv(['config', 'show', 'extra']), 'unexpected_argument');
+    expectCliError(() => parseArgv(['config', 'nope']), 'unknown_command');
+  });
+
+  it('documents the new options and config command in help', () => {
+    const help = renderHelp();
+    for (const needle of ['config  show', 'config  init', '--export', '--yes', '--force']) {
+      expect(help).toContain(needle);
+    }
   });
 });

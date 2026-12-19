@@ -1,8 +1,19 @@
-import { Keypair } from '@stellar/stellar-sdk';
-import { describe, expect, it } from 'vitest';
-import { resolveWhoamiConfig, whoamiCommand } from './config.js';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  configCommand,
+  configInitCommand,
+  configShowCommand,
+  resolveWhoamiConfig,
+  whoamiCommand,
+  type ConfigArgs,
+} from './config.js';
+import { CONFIG_FILE_NAME, parseConfigFile } from '../config.js';
+import { run, type CliIo } from '../index.js';
 import type { LeaseSession, SessionStore } from './lease.js';
-import type { CliIo } from '../index.js';
 
 const consumer = Keypair.random();
 const CONTRACT = 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC';
@@ -133,5 +144,292 @@ describe('whoamiCommand', () => {
         store: memoryStore(),
       }),
     ).rejects.toThrow(/Stellar secret seed/);
+  });
+});
+
+
+const CONFIG_CONTRACT = StrKey.encodeContract(Buffer.alloc(32, 11));
+
+function configArgs(overrides: Partial<ConfigArgs> = {}): ConfigArgs {
+  return { action: 'show', json: false, force: false, ...overrides };
+}
+
+function expectConfigError(fn: () => Promise<unknown>, code: string): Promise<void> {
+  return expect(fn()).rejects.toMatchObject({ code });
+}
+
+describe('configShowCommand', () => {
+  it('prints each setting with the layer that supplied it', async () => {
+    const { io, out } = captureIo();
+    const code = await configShowCommand(
+      configArgs(),
+      io,
+      {
+        flags: { network: 'testnet' },
+        environment: {
+          KEYLEASE_NETWORK: 'mainnet',
+          KEYLEASE_RPC_URL: 'https://rpc.env.example',
+          KEYLEASE_SERVICE: 'from-env',
+        },
+        file: {
+          network: 'local',
+          rpc: 'http://file.example',
+          contract: CONFIG_CONTRACT,
+          defaultService: 'from-file',
+        },
+      },
+    );
+
+    expect(code).toBe(0);
+    const text = out.join('\n');
+    expect(text).toContain('KEY');
+    expect(text).toContain('network   testnet');
+    expect(text).toContain('flag (--network)');
+    expect(text).toContain('rpc       https://rpc.env.example');
+    expect(text).toContain('environment (KEYLEASE_RPC_URL)');
+    expect(text).toContain(`contract  ${CONFIG_CONTRACT}`);
+    expect(text).toContain(`file (${CONFIG_FILE_NAME})`);
+    expect(text).toContain('service   from-env');
+    expect(text).toContain('environment (KEYLEASE_SERVICE)');
+  });
+
+  it('reports a fully default configuration without failing', async () => {
+    const { io, out } = captureIo();
+    const code = await configShowCommand(configArgs(), io, { environment: {}, file: {} });
+
+    expect(code).toBe(0);
+    const text = out.join('\n');
+    expect(text).toMatch(/network\s+testnet\s+default/);
+    expect(text).toMatch(/rpc\s+\(unset\)\s+unset/);
+    expect(text).toMatch(/contract\s+\(unset\)\s+unset/);
+    expect(text).toMatch(/service\s+\(unset\)\s+unset/);
+  });
+
+  it('emits per-key source metadata as JSON', async () => {
+    const { io, out } = captureIo();
+    const code = await configShowCommand(configArgs({ json: true }), io, {
+      environment: { KEYLEASE_NETWORK: 'mainnet' },
+      file: { rpc: 'https://rpc.file.example', defaultService: 'weather-api' },
+    });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(out.join('\n'))).toEqual({
+      network: { value: 'mainnet', source: 'environment', detail: 'KEYLEASE_NETWORK' },
+      rpc: { value: 'https://rpc.file.example', source: 'file', detail: CONFIG_FILE_NAME },
+      contract: { value: null, source: 'unset' },
+      service: { value: 'weather-api', source: 'file', detail: 'defaultService' },
+    });
+  });
+
+  it('never prints unrelated environment values such as secrets or tokens', async () => {
+    const { io, out } = captureIo();
+    const secret = Keypair.random().secret();
+    await configShowCommand(configArgs({ json: true }), io, {
+      environment: {
+        KEYLEASE_SECRET: secret,
+        KEYLEASE_SESSION_TOKEN: 'kls1.secret.payload',
+        KEYLEASE_NETWORK: 'local',
+      },
+      file: {},
+    });
+
+    const text = out.join('\n');
+    expect(text).not.toContain(secret);
+    expect(text).not.toContain('kls1.secret.payload');
+  });
+
+  it('rejects an unknown network from any layer', async () => {
+    const { io } = captureIo();
+    await expectConfigError(
+      () => configShowCommand(configArgs(), io, { environment: { KEYLEASE_NETWORK: 'moon' }, file: {} }),
+      'invalid_option',
+    );
+  });
+});
+
+describe('configInitCommand', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'keylease-config-init-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('writes only non-default keys as formatted JSON', async () => {
+    const { io, out } = captureIo();
+    const code = await configInitCommand(
+      configArgs({
+        action: 'init',
+        network: 'local',
+        rpc: 'http://localhost:9000/soroban/rpc',
+        contract: CONFIG_CONTRACT,
+        service: 'weather-api',
+      }),
+      io,
+      { cwd: dir, isInteractive: () => false },
+    );
+
+    expect(code).toBe(0);
+    expect(out.join('\n')).toContain(CONFIG_FILE_NAME);
+    const text = await readFile(join(dir, CONFIG_FILE_NAME), 'utf8');
+    expect(text.endsWith('\n')).toBe(true);
+    expect(parseConfigFile(text)).toEqual({
+      network: 'local',
+      rpc: 'http://localhost:9000/soroban/rpc',
+      contract: CONFIG_CONTRACT,
+      defaultService: 'weather-api',
+    });
+    expect(text).toContain('  "network": "local"');
+  });
+
+  it('omits the default network and an RPC URL equal to the network default', async () => {
+    const { io } = captureIo();
+    await configInitCommand(configArgs({ action: 'init', network: 'testnet' }), io, {
+      cwd: dir,
+      isInteractive: () => false,
+    });
+
+    expect(parseConfigFile(await readFile(join(dir, CONFIG_FILE_NAME), 'utf8'))).toEqual({});
+  });
+
+  it('refuses to overwrite an existing file without --force', async () => {
+    const path = join(dir, CONFIG_FILE_NAME);
+    await writeFile(path, '{"network":"mainnet"}\n');
+    const { io } = captureIo();
+
+    await expectConfigError(
+      () =>
+        configInitCommand(configArgs({ action: 'init', network: 'local' }), io, {
+          cwd: dir,
+          isInteractive: () => false,
+        }),
+      'config_exists',
+    );
+    expect(await readFile(path, 'utf8')).toBe('{"network":"mainnet"}\n');
+  });
+
+  it('overwrites an existing file when --force is set', async () => {
+    const path = join(dir, CONFIG_FILE_NAME);
+    await writeFile(path, '{"network":"mainnet"}\n');
+    const { io } = captureIo();
+
+    const code = await configInitCommand(
+      configArgs({ action: 'init', network: 'local', force: true }),
+      io,
+      { cwd: dir, isInteractive: () => false },
+    );
+
+    expect(code).toBe(0);
+    expect(parseConfigFile(await readFile(path, 'utf8'))).toEqual({ network: 'local' });
+  });
+
+  it('prompts for missing values on an interactive terminal', async () => {
+    const questions: string[] = [];
+    const answers = ['local', 'http://localhost:9000/soroban/rpc', CONFIG_CONTRACT, 'weather-api'];
+    const { io } = captureIo();
+
+    const code = await configInitCommand(configArgs({ action: 'init' }), io, {
+      cwd: dir,
+      isInteractive: () => true,
+      ask: async (question) => {
+        questions.push(question);
+        return answers.shift() ?? '';
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(questions).toHaveLength(4);
+    expect(questions[0]).toContain('network');
+    expect(parseConfigFile(await readFile(join(dir, CONFIG_FILE_NAME), 'utf8'))).toEqual({
+      network: 'local',
+      rpc: 'http://localhost:9000/soroban/rpc',
+      contract: CONFIG_CONTRACT,
+      defaultService: 'weather-api',
+    });
+  });
+
+  it('validates the generated content before writing', async () => {
+    const { io } = captureIo();
+    let wrote = false;
+
+    await expectConfigError(
+      () =>
+        configInitCommand(configArgs({ action: 'init', network: 'moon' }), io, {
+          cwd: dir,
+          isInteractive: () => false,
+          writeFile: async () => {
+            wrote = true;
+          },
+        }),
+      'invalid_option',
+    );
+    expect(wrote).toBe(false);
+  });
+
+  it('dispatches through configCommand and rejects an invalid subcommand', async () => {
+    const { io } = captureIo();
+    expect(
+      await configCommand(configArgs({ action: 'init', network: 'local' }), io, {
+        cwd: dir,
+        isInteractive: () => false,
+      }),
+    ).toBe(0);
+    expect(parseConfigFile(await readFile(join(dir, CONFIG_FILE_NAME), 'utf8'))).toEqual({
+      network: 'local',
+    });
+
+    const show = captureIo();
+    expect(await configCommand(configArgs(), show.io, { environment: {}, file: {} })).toBe(0);
+    expect(show.out.join('\n')).toContain('network');
+  });
+});
+
+describe('config command through run', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'keylease-config-run-'));
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('dispatches config show with the explicit flag layer', async () => {
+    const { io, out } = captureIo();
+    const code = await run(['config', 'show', '--json', '--network', 'testnet'], io, {
+      cwd: dir,
+      environment: { KEYLEASE_NETWORK: 'mainnet' },
+      config: { rpc: 'https://rpc.file.example' },
+    });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      network: { value: 'testnet', source: 'flag', detail: '--network' },
+      rpc: { value: 'https://rpc.file.example', source: 'file' },
+    });
+  });
+
+  it('writes a starter config through run', async () => {
+    const { io } = captureIo();
+    const code = await run(['config', 'init', '--network', 'local'], io, {
+      cwd: dir,
+      environment: {},
+      config: {},
+    });
+
+    expect(code).toBe(0);
+    expect(parseConfigFile(await readFile(join(dir, CONFIG_FILE_NAME), 'utf8'))).toEqual({
+      network: 'local',
+    });
+  });
+
+  it('reports a usage error for an unknown config subcommand', async () => {
+    const { io, err } = captureIo();
+    expect(await run(['config', 'nope'], io, { cwd: dir, environment: {}, config: {} })).toBe(2);
+    expect(err.join('\n')).toContain('unknown config subcommand');
   });
 });

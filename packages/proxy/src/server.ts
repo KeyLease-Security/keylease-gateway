@@ -358,7 +358,6 @@ export function buildUpstreamHeaders(
     if (lower.startsWith('x-keylease-')) continue;
     // Forwarding metadata is rebuilt by the proxy from trusted values only.
     if (lower.startsWith('x-forwarded-')) continue;
-    if (allowlist !== undefined && !allowlist.has(lower)) continue;
     if (lower === 'authorization') {
       if (options.forwardAuthorization === true) {
         out[lower] = Array.isArray(value) ? value.join(', ') : value;
@@ -371,6 +370,7 @@ export function buildUpstreamHeaders(
     ) {
       out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
     }
+    out[lower] = Array.isArray(value) ? value.join(lower === 'cookie' ? '; ' : ', ') : value;
   }
   return out;
 }
@@ -403,8 +403,15 @@ function allowsBody(method: string): boolean {
 export function copyResponseHeaders(reply: FastifyReply, headers: Headers): void {
   const setCookies = typeof headers.getSetCookie === 'function' ? headers.getSetCookie() : [];
   const accumulated = new Map<string, string[]>();
+  let encoded = false;
+  let contentLength: string | undefined;
   for (const [key, value] of headers) {
     const lower = key.toLowerCase();
+    if (lower === 'content-length') {
+      contentLength = value;
+      continue;
+    }
+    if (lower === 'content-encoding') encoded = true;
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
     if (DROPPED_RESPONSE_HEADERS.has(lower)) continue;
     if (lower === 'set-cookie') continue;
@@ -415,6 +422,9 @@ export function copyResponseHeaders(reply: FastifyReply, headers: Headers): void
     } else {
       values.push(value);
     }
+  }
+  if (contentLength !== undefined && !encoded) {
+    accumulated.set('content-length', [contentLength]);
   }
   for (const [key, values] of accumulated) {
     reply.header(key, values.length === 1 ? values[0]! : values.join(', '));

@@ -5,10 +5,12 @@ import { StrKey } from '@stellar/stellar-sdk';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   CONFIG_FILE_NAME,
+  CONFIG_SETTINGS,
   DEFAULT_NETWORK,
   loadConfigFile,
   parseConfigFile,
   resolveConfig,
+  resolveConfigWithSources,
 } from './config.js';
 import { CliError, parseArgv, run, type CliIo } from './index.js';
 import type { LeaseSession } from './commands/lease.js';
@@ -308,5 +310,101 @@ describe('run with .keyleaserc.json', () => {
     const help = captureIo();
     expect(await run(['help'], help.io, { cwd: dir })).toBe(0);
     expect(help.out.join('\n')).toContain('Usage:');
+  });
+});
+
+
+describe('resolveConfigWithSources', () => {
+  it('marks every setting as default or unset in a fully default configuration', () => {
+    const report = resolveConfigWithSources({});
+
+    expect(report.config).toEqual({
+      network: DEFAULT_NETWORK,
+      rpc: undefined,
+      contract: undefined,
+      service: undefined,
+    });
+    expect(report.settings.map(({ key, value, source }) => ({ key, value, source }))).toEqual([
+      { key: 'network', value: 'testnet', source: 'default' },
+      { key: 'rpc', value: undefined, source: 'unset' },
+      { key: 'contract', value: undefined, source: 'unset' },
+      { key: 'service', value: undefined, source: 'unset' },
+    ]);
+    expect(report.settings.map((entry) => entry.key)).toEqual([...CONFIG_SETTINGS]);
+  });
+
+  it('reports the winning layer for mixed flag, environment and file layers', () => {
+    const contract = StrKey.encodeContract(Buffer.alloc(32, 5));
+    const report = resolveConfigWithSources({
+      flags: { network: 'testnet' },
+      env: {
+        KEYLEASE_NETWORK: 'mainnet',
+        KEYLEASE_RPC_URL: 'https://rpc.env.example',
+        KEYLEASE_SERVICE: 'from-env',
+      },
+      file: {
+        network: 'local',
+        rpc: 'http://file.example',
+        contract,
+        defaultService: 'from-file',
+      },
+    });
+
+    expect(report.config).toEqual({
+      network: 'testnet',
+      rpc: 'https://rpc.env.example',
+      contract,
+      service: 'from-env',
+    });
+    expect(
+      Object.fromEntries(
+        report.settings.map((entry) => [entry.key, { value: entry.value, source: entry.source, detail: entry.detail }]),
+      ),
+    ).toEqual({
+      network: { value: 'testnet', source: 'flag', detail: '--network' },
+      rpc: {
+        value: 'https://rpc.env.example',
+        source: 'environment',
+        detail: 'KEYLEASE_RPC_URL',
+      },
+      contract: { value: contract, source: 'file', detail: CONFIG_FILE_NAME },
+      service: { value: 'from-env', source: 'environment', detail: 'KEYLEASE_SERVICE' },
+    });
+  });
+
+  it('attributes the legacy KEYLEASE_CONTRACT alias to the environment', () => {
+    const contract = StrKey.encodeContract(Buffer.alloc(32, 6));
+    const report = resolveConfigWithSources({ env: { KEYLEASE_CONTRACT: contract } });
+    const entry = report.settings.find((setting) => setting.key === 'contract');
+
+    expect(entry).toMatchObject({
+      value: contract,
+      source: 'environment',
+      detail: 'KEYLEASE_CONTRACT',
+    });
+  });
+
+  it('keeps resolveConfig output identical to the report config', () => {
+    const layers = {
+      flags: { rpc: 'https://rpc.flag.example' },
+      env: { KEYLEASE_NETWORK: 'mainnet', KEYLEASE_SERVICE: 'env-service' },
+      file: { contract: StrKey.encodeContract(Buffer.alloc(32, 7)) },
+    };
+
+    expect(resolveConfig(layers)).toEqual(resolveConfigWithSources(layers).config);
+  });
+
+  it('treats empty layer values as absent and keeps looking lower', () => {
+    const report = resolveConfigWithSources({
+      flags: { rpc: '' },
+      env: { KEYLEASE_RPC_URL: '' },
+      file: { rpc: 'https://rpc.file.example' },
+    });
+
+    expect(report.config.rpc).toBe('https://rpc.file.example');
+    expect(report.settings.find((setting) => setting.key === 'rpc')).toMatchObject({
+      source: 'file',
+      detail: CONFIG_FILE_NAME,
+    });
   });
 });

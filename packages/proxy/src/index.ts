@@ -88,6 +88,12 @@ export interface ProxyEnv {
   KEYLEASE_CIRCUIT_BREAKER_THRESHOLD?: string | undefined;
   KEYLEASE_CIRCUIT_BREAKER_COOLDOWN_MS?: string | undefined;
   KEYLEASE_FORWARD_TRACE_HEADERS?: string | undefined;
+  KEYLEASE_KEEP_ALIVE_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_REQUEST_TIMEOUT_MS?: string | undefined;
+  KEYLEASE_CORS_ALLOWED_ORIGINS?: string | undefined;
+  KEYLEASE_CORS_ALLOWED_HEADERS?: string | undefined;
+  KEYLEASE_CORS_ALLOW_CREDENTIALS?: string | undefined;
+  KEYLEASE_CORS_MAX_AGE_SECONDS?: string | undefined;
   PORT?: string | undefined;
   HOST?: string | undefined;
 }
@@ -128,6 +134,10 @@ export interface ResolvedConfig {
   circuitBreakerCooldownMs: number;
   /** Forward W3C trace headers upstream, generating one when absent. */
   forwardTraceHeaders: boolean;
+  /** Fastify inbound socket keep-alive window in milliseconds. */
+  keepAliveTimeoutMs: number;
+  /** Browser CORS policy applied to preflight and forwarded responses. */
+  cors: ResolvedCorsOptions;
 }
 
 export const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -421,6 +431,8 @@ export function describeConfig(config: ResolvedConfig): Record<string, unknown> 
     keepAliveTimeoutMs: config.keepAliveTimeoutMs,
     incomingRequestTimeoutMs: config.incomingRequestTimeoutMs,
     requestTimeoutMs: config.requestTimeoutMs,
+    keepAliveTimeoutMs: config.keepAliveTimeoutMs,
+    cors: config.cors,
     responseHeaderTimeoutMs: config.responseHeaderTimeoutMs,
     cors: config.cors,
     forwardAuthorization: config.forwardAuthorization,
@@ -556,6 +568,8 @@ export async function startProxy(env: ProxyEnv = process.env): Promise<{
     keepAliveTimeoutMs: config.keepAliveTimeoutMs,
     incomingRequestTimeoutMs: config.incomingRequestTimeoutMs,
     requestTimeoutMs: config.requestTimeoutMs,
+    keepAliveTimeoutMs: config.keepAliveTimeoutMs,
+    cors: config.cors,
     responseHeaderTimeoutMs: config.responseHeaderTimeoutMs,
     maxBodyBytes: config.maxBodyBytes,
     maxInFlight: config.maxInFlight,

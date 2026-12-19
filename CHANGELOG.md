@@ -46,6 +46,18 @@ packages and workspace remain at `0.1.0`.
   `lease_extended` event.
 - Contract and troubleshooting documentation for the new entry point. The CLI
   has no `extend` command yet; call the contract directly.
+- `keylease env --export` writes `export KEY=value` assignments, and rewrites
+  managed entries with an `export` prefix consistently; `--unset` removes both
+  forms.
+- `keylease config show [--json]` prints each resolved setting with the layer
+  that supplied it (flag, environment, file or default) and never prints
+  unrelated environment values.
+- `keylease config init [--force]` writes a validated starter
+  `.keyleaserc.json` containing only non-default keys and refuses to overwrite
+  an existing file without `--force`.
+- `keylease settle` and `keylease revoke` ask for confirmation on interactive
+  terminals, showing the action, lease id and service; `--yes` skips the prompt
+  for scripted runs.
 
 ### Changed
 
@@ -59,6 +71,15 @@ packages and workspace remain at `0.1.0`.
 
 ### Fixed
 
+- CLI build and tests on `main`: removed duplicated retry and `acquire` blocks,
+  repaired `status --lease` remaining-calls rendering, restored `--quiet`
+  parsing, and made session-token redaction stop at trailing punctuation.
+- Proxy build and tests on `main`: removed duplicated CORS/option declarations,
+  restored the dropped CORS and timeout configuration, and preserved response
+  `content-length` for decoded bodies.
+- `docs/contract-errors.md` lists codes 16–19, and
+  `scripts/coverage-comment.test.mjs` runs under Vitest with the rest of the
+  `scripts` suite.
 - `keylease-core` compiles again: `main` referenced constants, error variants,
   the admin events and the service list helpers that were never defined. The
   missing error variants are appended as `InvalidService = 17`,

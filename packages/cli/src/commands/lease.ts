@@ -59,6 +59,9 @@ export interface EnvArgs {
   lease?: string;
   /** Remove the KeyLease-managed keys from `file` instead of writing them. */
   unset?: boolean;
+  /** Emit `export KEY=value` assignments instead of bare `KEY=value`. */
+  export?: boolean;
+  quiet?: boolean;
 }
 
 export interface QuoteArgs extends NetworkArgs {
@@ -602,7 +605,9 @@ export async function acquireCommand(
   io: CliIo,
   deps: AcquireDeps = {},
 ): Promise<number> {
-  const createClient = deps.createClient ?? ((a: AcquireArgs) => defaultCreateClient(a, deps.logger));
+  const createClient: (a: AcquireArgs) => Pick<SorobanClient, 'createLease'> &
+    Partial<Pick<SorobanClient, 'quote' | 'getLeaseState'>> =
+    deps.createClient ?? ((a: AcquireArgs) => defaultCreateClient(a, deps.logger));
   const store = deps.store ?? fileSessionStore();
   const now = deps.now ?? (() => Date.now());
   const client = createClient(args);
@@ -795,17 +800,30 @@ export function quoteEnvValue(value: string): string {
   return `"${value.replace(/[\\"$]/g, (char) => `\\${char}`)}"`;
 }
 
+export interface MergeEnvOptions {
+  /** Emit `export KEY=value` for every managed assignment. */
+  export?: boolean;
+}
+
 /**
  * Merges key/value pairs into existing `.env` text: unknown lines are kept
  * verbatim, previously set `KEY` are replaced in place, new keys appended.
+ *
+ * Existing entries keep their `export` prefix unless `options.export` is set,
+ * in which case every managed assignment is rewritten with one.
  */
-export function mergeEnv(existing: string, entries: Record<string, string>): string {
+export function mergeEnv(
+  existing: string,
+  entries: Record<string, string>,
+  options: MergeEnvOptions = {},
+): string {
+  const forceExport = options.export === true;
   const lines = existing.length > 0 ? existing.split('\n') : [];
   const emitted = new Set<string>();
   const out = lines.map((line) => {
     const match = /^(export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trimEnd());
     if (!match) return line;
-    const exportPrefix = match[1] ?? '';
+    const exportPrefix = forceExport ? 'export ' : (match[1] ?? '');
     const key = match[2] as string;
     if (key in entries && !emitted.has(key)) {
       emitted.add(key);
@@ -825,7 +843,7 @@ export function mergeEnv(existing: string, entries: Record<string, string>): str
   for (const [key, value] of Object.entries(entries)) {
     if (!emitted.has(key)) {
       emitted.add(key);
-      out.push(`${key}=${quoteEnvValue(value)}`);
+      out.push(`${forceExport ? 'export ' : ''}${key}=${quoteEnvValue(value)}`);
     }
   }
 
@@ -893,7 +911,7 @@ export async function envCommand(
   // wider than 0600 before new secrets are merged into it.
   await restrictEnvFile(args.file, chmodFile);
   const existing = await read(args.file).catch(() => '');
-  const merged = mergeEnv(existing, entries);
+  const merged = mergeEnv(existing, entries, { export: args.export === true });
   const unchanged = existing === merged;
   if (!unchanged) {
     await mkdir(dirname(args.file), { recursive: true });

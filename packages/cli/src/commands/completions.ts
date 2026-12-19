@@ -26,7 +26,11 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--contract': 'keylease-core contract id',
   '--prune': 'remove expired sessions',
   '--unset': 'remove KeyLease session keys from the env file',
+  '--export': 'write export KEY=value assignments',
+  '--yes': 'skip the confirmation prompt',
+  '--force': 'overwrite an existing config file',
   '--json': 'machine-readable JSON output',
+  '--quiet': 'suppress human-readable success output',
   '--verbose': 'print debug diagnostics to stderr',
   '--quiet': 'suppress human-readable success output',
   '--fee': 'transaction fee in stroops',
@@ -84,12 +88,12 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   {
     name: 'settle',
     summary: 'Settle a lease: provider payout and consumer refund',
-    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'revoke',
     summary: 'End a lease early and refund its unused calls',
-    flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+    flags: ['--lease', '--secret', '--yes', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'use-call',
@@ -105,6 +109,11 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
     name: 'release',
     summary: 'Release an expired lease to claim the consumer refund',
     flags: ['--lease', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'config',
+    summary: 'Show resolved configuration or write a starter config file',
+    flags: ['--force', '--service', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'sessions',

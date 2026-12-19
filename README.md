@@ -346,9 +346,10 @@ remains parseable; success JSON is written to stdout.
 | `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token; `--duration` is 60 seconds to 365 days |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session; `--duration` is 60 seconds to 365 days |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --secret <key>` | Invokes `create_lease` (paying the SAC token into escrow) and prints a signed session bearer token |
-| `keylease env --service <id> [--file .env] [--lease <id>]` | Writes the temporary keys of an acquired lease into a local `.env`. Selects newest unexpired lease by default, or explicit lease via `--lease <id>` |
+| `keylease env --service <id> [--file .env] [--lease <id>] [--export]` | Writes the temporary keys of an acquired lease into a local `.env`. Selects newest unexpired lease by default, or explicit lease via `--lease <id>` |
+| `keylease env --service <id> --export [--file .env]` | Writes `export KEY=value` assignments so the file can be sourced directly |
 | `keylease acquire --service <id> --calls <n> --duration <secs> --dry-run` | Quotes the price of those calls without signing, creating a lease or storing a session |
-| `keylease env --service <id> [--file .env]` | Writes the temporary keys of an acquired lease into a local `.env` |
+| `keylease env --service <id> [--file .env] [--export]` | Writes the temporary keys of an acquired lease into a local `.env` |
 | `keylease env --unset [--file .env]` | Removes the KeyLease session keys (`KEYLEASE_SESSION_TOKEN`, `KEYLEASE_LEASE_ID`, `KEYLEASE_SERVICE`, …) from the `.env`, keeping every other line |
 | `keylease status --lease <id>` | Reads live lease state by simulating `get_lease` |
 | `keylease status --token <token>` | Verifies a session token offline |
@@ -356,8 +357,8 @@ remains parseable; success JSON is written to stdout.
 | `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
 | `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
-| `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Settles multiple expired/exhausted leases |
-| `keylease revoke --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Revokes multiple leases and refunds unused calls |
+| `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--yes]` | Settles multiple expired/exhausted leases |
+| `keylease revoke --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--yes]` | Revokes multiple leases and refunds unused calls |
 | `keylease help` · `keylease --version` | Help / version |
 
 Common flags: `--network testnet|mainnet|local`, `--rpc <url>`,
@@ -372,9 +373,17 @@ IDs are de-duplicated and each lease gets an outcome in the summary table; with
 lease is reported as `already_settled` and does not stop the batch. Both
 commands continue through all IDs and return exit code 1 if any lease has a
 real failure, or 0 if all leases succeeded or were already settled.
+
+Because both commands move escrow irreversibly, they ask for confirmation when
+stdin and stdout are both TTYs and `--yes` is absent. The prompt shows the
+requested action, lease id and service. Declining skips that lease without
+submitting a transaction and reports it as `cancelled`. Scripted and non-TTY
+runs proceed without a prompt; pass `--yes` to make that explicit.
 | `keylease completions <shell>` | Prints a bash, zsh or fish completion script (`bash`, `zsh`, `fish`) |
-| `keylease settle --lease <id> --secret <key>` | Settles an expired/exhausted lease: provider payout + consumer refund |
-| `keylease revoke --lease <id> --secret <key>` | Ends a lease early and refunds its unused calls |
+| `keylease settle --lease <id> --secret <key> [--yes]` | Settles an expired/exhausted lease: provider payout + consumer refund |
+| `keylease revoke --lease <id> --secret <key> [--yes]` | Ends a lease early and refunds its unused calls |
+| `keylease config show [--json]` | Prints each resolved setting (`network`, `rpc`, `contract`, `service`) and the layer that supplied it |
+| `keylease config init [--force]` | Writes a starter `.keyleaserc.json` containing only non-default keys; refuses to overwrite without `--force` |
 | `keylease use-call --lease <id> --count <n> --secret <gateway-key>` | Commits served calls on chain as the registered gateway. **Spends quota without serving a call** — use only to reconcile after a proxy outage |
 | `keylease whoami [--secret <key>] [--json]` | Prints the resolved network, RPC URL, contract id, consumer public key and locally stored leases |
 | `keylease help` · `keylease --version` | Help / version |
@@ -575,6 +584,9 @@ existing content according to these rules:
 
 - Matching keys are replaced in place, preserving their relative line order and
   any `export` prefix from the original assignment
+- With `--export`, every managed assignment is rewritten with an `export`
+  prefix, including keys that were previously bare; unrelated lines keep their
+  own prefix
 - Duplicate assignments of the same key (whether prefixed with `export` or not)
   are deduplicated — only the first occurrence is kept, updated with the new
   value; subsequent duplicates are dropped
@@ -672,6 +684,38 @@ Precedence for every key, highest first:
 | 2 | environment (`KEYLEASE_NETWORK`, `KEYLEASE_RPC_URL`, `KEYLEASE_CONTRACT_ID` or `KEYLEASE_CONTRACT`, `KEYLEASE_SERVICE`) |
 | 3 | `.keyleaserc.json` |
 | 4 | built-in default (`network=testnet`; no rpc, contract or service) |
+
+#### Inspecting the resolved configuration
+
+`keylease config show` prints each resolved setting and the layer that supplied
+it, which makes precedence problems visible without guessing:
+
+```text
+KEY       VALUE                            SOURCE
+network   testnet                          default
+rpc       https://rpc.env.example          environment (KEYLEASE_RPC_URL)
+contract  CC2YHTV3...UOXDA3KRC             file (.keyleaserc.json)
+service   weather-api                      file (defaultService)
+```
+
+Add `--json` for per-key `{ value, source, detail }` objects. Only the four
+known settings are reported, so unrelated environment values such as
+`KEYLEASE_SECRET` or session tokens are never printed.
+
+#### Writing a starter configuration
+
+`keylease config init` writes a formatted `.keyleaserc.json` from the current
+flags, prompting for missing values on an interactive terminal. Only
+non-default keys are written: the default `testnet` network, an RPC URL equal
+to the network default, and empty values are omitted.
+
+```bash
+keylease config init --network local --contract CC2YHTV3... --service weather-api
+```
+
+The generated content is validated with the same parser the CLI uses before it
+is written. The command refuses to overwrite an existing file unless `--force`
+is passed.
 
 ### Shell completions
 

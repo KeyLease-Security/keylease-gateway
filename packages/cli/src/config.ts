@@ -37,6 +37,29 @@ export interface ResolvedConfig {
   service: string | undefined;
 }
 
+/** Every setting `config show` reports. */
+export const CONFIG_SETTINGS = ['network', 'rpc', 'contract', 'service'] as const;
+
+export type ConfigSetting = (typeof CONFIG_SETTINGS)[number];
+
+/** Layer that supplied a resolved setting. */
+export type ConfigSource = 'flag' | 'environment' | 'file' | 'default' | 'unset';
+
+/** One resolved setting together with the layer it came from. */
+export interface ConfigSettingSource {
+  key: ConfigSetting;
+  value: string | undefined;
+  source: ConfigSource;
+  /** Layer-specific name: flag, environment variable or file key. */
+  detail?: string;
+}
+
+/** Resolved configuration plus per-key source metadata. */
+export interface ResolvedConfigReport {
+  config: ResolvedConfig;
+  settings: ConfigSettingSource[];
+}
+
 function describeValue(value: unknown): string {
   if (typeof value === 'string') return `"${value}"`;
   const json = JSON.stringify(value);
@@ -111,43 +134,104 @@ export async function loadConfigFile(cwd: string = process.cwd()): Promise<Keyle
   return parseConfigFile(text, path);
 }
 
-function firstValue(...values: Array<string | undefined>): string | undefined {
-  for (const value of values) {
-    if (value !== undefined && value.length > 0) return value;
+interface LayerCandidate {
+  value: string | undefined;
+  source: ConfigSource;
+  detail?: string;
+}
+
+function firstCandidate(...candidates: LayerCandidate[]): LayerCandidate {
+  for (const candidate of candidates) {
+    if (candidate.value !== undefined && candidate.value.length > 0) return candidate;
   }
-  return undefined;
+  return { value: undefined, source: 'unset' };
+}
+
+/**
+ * Applies the documented precedence for every key and records the layer that
+ * supplied it: flag > environment (`KEYLEASE_*`) > `.keyleaserc.json` > default.
+ *
+ * The service id follows the same order, with `defaultService` in the file and
+ * `KEYLEASE_SERVICE` standing in for a missing `--service`.
+ */
+export function resolveConfigWithSources(layers: ConfigLayers = {}): ResolvedConfigReport {
+  const flags = layers.flags ?? {};
+  const env = layers.env ?? {};
+  const file = layers.file ?? {};
+
+  const network = firstCandidate(
+    { value: flags.network, source: 'flag', detail: '--network' },
+    { value: env['KEYLEASE_NETWORK'], source: 'environment', detail: 'KEYLEASE_NETWORK' },
+    { value: file.network, source: 'file', detail: CONFIG_FILE_NAME },
+    { value: DEFAULT_NETWORK, source: 'default' },
+  );
+  const networkName = network.value ?? DEFAULT_NETWORK;
+  if (!Object.hasOwn(NETWORKS, networkName)) {
+    throw new CliError(
+      `unknown network "${networkName}" (expected one of: ${Object.keys(NETWORKS).join(', ')})`,
+      'invalid_option',
+    );
+  }
+
+  const rpc = firstCandidate(
+    { value: flags.rpc, source: 'flag', detail: '--rpc' },
+    { value: env['KEYLEASE_RPC_URL'], source: 'environment', detail: 'KEYLEASE_RPC_URL' },
+    { value: file.rpc, source: 'file', detail: CONFIG_FILE_NAME },
+  );
+  const contract = firstCandidate(
+    { value: flags.contract, source: 'flag', detail: '--contract' },
+    { value: env['KEYLEASE_CONTRACT_ID'], source: 'environment', detail: 'KEYLEASE_CONTRACT_ID' },
+    { value: env['KEYLEASE_CONTRACT'], source: 'environment', detail: 'KEYLEASE_CONTRACT' },
+    { value: file.contract, source: 'file', detail: CONFIG_FILE_NAME },
+  );
+  const service = firstCandidate(
+    { value: flags.service, source: 'flag', detail: '--service' },
+    { value: env['KEYLEASE_SERVICE'], source: 'environment', detail: 'KEYLEASE_SERVICE' },
+    { value: file.defaultService, source: 'file', detail: 'defaultService' },
+  );
+
+  const settings: ConfigSettingSource[] = [
+    {
+      key: 'network',
+      value: network.value,
+      source: network.source,
+      ...(network.detail ? { detail: network.detail } : {}),
+    },
+    {
+      key: 'rpc',
+      value: rpc.value,
+      source: rpc.source,
+      ...(rpc.detail ? { detail: rpc.detail } : {}),
+    },
+    {
+      key: 'contract',
+      value: contract.value,
+      source: contract.source,
+      ...(contract.detail ? { detail: contract.detail } : {}),
+    },
+    {
+      key: 'service',
+      value: service.value,
+      source: service.source,
+      ...(service.detail ? { detail: service.detail } : {}),
+    },
+  ];
+
+  return {
+    config: {
+      network: networkName,
+      rpc: rpc.value,
+      contract: contract.value,
+      service: service.value,
+    },
+    settings,
+  };
 }
 
 /**
  * Applies the documented precedence for every key:
  * flag > environment (`KEYLEASE_*`) > `.keyleaserc.json` > built-in default.
- *
- * The service id follows the same order, with `defaultService` in the file and
- * `KEYLEASE_SERVICE` standing in for a missing `--service`.
  */
 export function resolveConfig(layers: ConfigLayers = {}): ResolvedConfig {
-  const flags = layers.flags ?? {};
-  const env = layers.env ?? {};
-  const file = layers.file ?? {};
-
-  const network =
-    firstValue(flags.network, env['KEYLEASE_NETWORK'], file.network) ?? DEFAULT_NETWORK;
-  if (!Object.hasOwn(NETWORKS, network)) {
-    throw new CliError(
-      `unknown network "${network}" (expected one of: ${Object.keys(NETWORKS).join(', ')})`,
-      'invalid_option',
-    );
-  }
-
-  return {
-    network,
-    rpc: firstValue(flags.rpc, env['KEYLEASE_RPC_URL'], file.rpc),
-    contract: firstValue(
-      flags.contract,
-      env['KEYLEASE_CONTRACT_ID'],
-      env['KEYLEASE_CONTRACT'],
-      file.contract,
-    ),
-    service: firstValue(flags.service, env['KEYLEASE_SERVICE'], file.defaultService),
-  };
+  return resolveConfigWithSources(layers).config;
 }
