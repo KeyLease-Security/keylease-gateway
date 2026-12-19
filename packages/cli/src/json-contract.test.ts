@@ -41,10 +41,19 @@ export const JSON_SCHEMAS: Record<string, JsonSchema> = {
     lease: ['object', 'null'],
   },
   sessions: {
+    schemaVersion: 'number',
+    sessions: 'array',
+  },
+  services: {
+    start: 'number',
+    limit: 'number',
+    services: 'array',
+  },
+  setServiceActive: {
     service: 'string',
-    lease_id: 'string',
-    expires_at: 'number',
-    status: 'string',
+    provider: 'string',
+    active: 'boolean',
+    price_per_call: 'number',
   },
   lifecycle: {
     leaseId: 'string',
@@ -130,8 +139,44 @@ describe('shared JSON output contracts', () => {
       JSON_SCHEMAS.statusLease,
     );
     assertShape(
-      [{ service: 'weather-api', lease_id: '42', expires_at: 1_700_003_600, status: 'active' }],
-      ['array'],
+      {
+        schemaVersion: 1,
+        sessions: [
+          {
+            service: 'weather-api',
+            lease_id: '42',
+            calls_limit: 10,
+            remaining_calls: 7,
+            expires_at: 1_700_003_600,
+            status: 'active',
+          },
+        ],
+      },
+      JSON_SCHEMAS.sessions,
+    );
+    assertShape(
+      {
+        start: 0,
+        limit: 50,
+        services: [
+          {
+            service: 'weather-api',
+            provider: 'Gprovider',
+            active: true,
+            price_per_call: 1_000,
+          },
+        ],
+      },
+      JSON_SCHEMAS.services,
+    );
+    assertShape(
+      {
+        service: 'weather-api',
+        provider: 'Gprovider',
+        active: false,
+        price_per_call: 1_000,
+      },
+      JSON_SCHEMAS.setServiceActive,
     );
     assertShape({ leaseId: '42', status: 'settled' }, JSON_SCHEMAS.lifecycle);
     assertShape(

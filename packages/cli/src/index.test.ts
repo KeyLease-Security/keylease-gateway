@@ -544,6 +544,89 @@ describe('parseArgv', () => {
       command: 'sessions',
       args: { prune: true, json: true },
     });
+    expect(parseArgv(['sessions', '--remove', 'lease-1,lease-2', '--remove', 'lease-2'])).toEqual({
+      command: 'sessions',
+      args: { prune: false, remove: ['lease-1', 'lease-2'], json: false },
+    });
+    expectCliError(() => parseArgv(['sessions', '--remove', 'a', '--prune']), 'invalid_option');
+    expectCliError(() => parseArgv(['sessions', '--remove', '1,,2']), 'invalid_option');
+  });
+
+  it('parses services with pagination flags and validates them', () => {
+    expect(parseArgv(['services'])).toEqual({
+      command: 'services',
+      args: { start: 0, limit: 50, json: false, network: undefined, rpc: undefined, contract: undefined },
+    });
+    expect(parseArgv(['services', 'list', '--start', '10', '--limit', '25', '--json'])).toEqual({
+      command: 'services',
+      args: {
+        start: 10,
+        limit: 25,
+        json: true,
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+      },
+    });
+    expectCliError(() => parseArgv(['services', '--start=-1']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--start', '1.5']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--limit', '0']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--limit', '51']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', '--limit', 'abc']), 'invalid_option');
+    expectCliError(() => parseArgv(['services', 'prune']), 'unexpected_argument');
+  });
+
+  it('parses set-service-active with a strict boolean --active', () => {
+    expect(
+      parseArgv([
+        'set-service-active',
+        '--service',
+        'weather-api',
+        '--active',
+        'false',
+        '--secret',
+        SECRET,
+        '--fee',
+        '5000',
+        '--timeout',
+        '90',
+        '--json',
+      ]),
+    ).toEqual({
+      command: 'set-service-active',
+      args: {
+        service: 'weather-api',
+        active: false,
+        secret: SECRET,
+        fee: 5_000,
+        timeout: 90,
+        json: true,
+        network: undefined,
+        rpc: undefined,
+        contract: undefined,
+      },
+    });
+    expectCliError(
+      () =>
+        parseArgv([
+          'set-service-active',
+          '--service',
+          'weather-api',
+          '--active',
+          'yes',
+          '--secret',
+          SECRET,
+        ]),
+      'invalid_option',
+    );
+    expectCliError(
+      () => parseArgv(['set-service-active', '--service', 'weather-api', '--secret', SECRET]),
+      'missing_option',
+    );
+    expectCliError(
+      () => parseArgv(['set-service-active', '--service', 'weather-api', '--active', 'true']),
+      'missing_option',
+    );
   });
 
   it('parses repeated and comma-separated lifecycle lease ids without duplicates', () => {
@@ -653,8 +736,14 @@ describe('renderHelp', () => {
       'use-call',
       'whoami',
       'sessions',
+      'services',
+      'set-service-active',
       'completions',
       '--prune',
+      '--remove',
+      '--start',
+      '--limit',
+      '--active',
       '--check-chain',
       '--dry-run',
       '--secret',
@@ -975,14 +1064,18 @@ describe('run', () => {
         sessions: { store, now: () => NOW_MS },
       }),
     ).toBe(0);
-    expect(JSON.parse(out.join('\n'))).toEqual([
-      {
-        service: 'weather-api',
-        lease_id: 'lease-abc',
-        expires_at: now + 60,
-        status: 'active',
-      },
-    ]);
+    expect(JSON.parse(out.join('\n'))).toEqual({
+      schemaVersion: 1,
+      sessions: [
+        {
+          service: 'weather-api',
+          lease_id: 'lease-abc',
+          calls_limit: 5,
+          expires_at: now + 60,
+          status: 'active',
+        },
+      ],
+    });
   });
 
   it('parses and dispatches release command', async () => {

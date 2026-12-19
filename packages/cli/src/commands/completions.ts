@@ -25,6 +25,10 @@ export const FLAG_DESCRIPTIONS: Record<string, string> = {
   '--rpc': 'Soroban RPC endpoint',
   '--contract': 'keylease-core contract id',
   '--prune': 'remove expired sessions',
+  '--remove': 'forget one or more stored lease ids',
+  '--start': 'zero-based offset of the first service in the page',
+  '--limit': 'maximum number of services in the page (1-50)',
+  '--active': 'activate or pause a service (true or false)',
   '--unset': 'remove KeyLease session keys from the env file',
   '--json': 'machine-readable JSON output',
   '--verbose': 'print debug diagnostics to stderr',
@@ -48,6 +52,10 @@ export const VALUE_FLAGS: readonly string[] = [
   '--rpc',
   '--contract',
   '--count',
+  '--remove',
+  '--start',
+  '--limit',
+  '--active',
   '--fee',
   '--timeout',
 ];
@@ -108,8 +116,18 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   },
   {
     name: 'sessions',
-    summary: 'List or prune locally stored leases',
-    flags: ['--prune', '--json', '--help'],
+    summary: 'List, prune or forget locally stored leases',
+    flags: ['--prune', '--remove', '--json', '--help'],
+  },
+  {
+    name: 'services',
+    summary: 'List registered services and their price per call',
+    flags: ['--start', '--limit', '--network', '--rpc', '--contract', '--json', '--help'],
+  },
+  {
+    name: 'set-service-active',
+    summary: 'Pause or resume a service as its provider',
+    flags: ['--service', '--active', '--secret', '--fee', '--timeout', '--network', '--rpc', '--contract', '--json', '--help'],
   },
   {
     name: 'completions',

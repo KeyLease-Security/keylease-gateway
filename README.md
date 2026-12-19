@@ -354,8 +354,11 @@ remains parseable; success JSON is written to stdout.
 | `keylease status --token <token>` | Verifies a session token offline |
 | `keylease status --token <token> --check-chain [--json]` | Also checks the referenced lease's on-chain active state, consumer, and remaining quota |
 | `keylease status --all [--json]` | Looks up every stored unexpired lease (deduplicated, 4 lookups at a time) and prints calls used against limits; expired, settled/revoked, missing or failing leases are shown as unavailable without failing the command |
-| `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status |
+| `keylease sessions [--json]` | Lists locally stored leases with cost, expiry, and status; `--json` uses the versioned `{ schemaVersion: 1, sessions: [...] }` envelope |
 | `keylease sessions --prune [--json]` | Removes locally stored leases that have expired |
+| `keylease sessions --remove <id> [--remove <id> ...] [--json]` | Removes the given lease IDs from the local session store across all services, whether active or expired. IDs can be repeated or comma-separated; the command reports whether each ID existed |
+| `keylease services [list] [--start <n>] [--limit <n>] [--json]` | Calls `list_services` and prints each service ID, active flag and price per call. `--start` defaults to `0`; `--limit` is 1 to 50 (default `50`) |
+| `keylease set-service-active --service <id> --active true\|false --secret <key> [--json]` | Calls `set_service_active` as the provider account to pause (`false`) or resume (`true`) a service |
 | `keylease settle --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Settles multiple expired/exhausted leases |
 | `keylease revoke --lease <id>[,<id>...] [--lease <id> ...] --secret <key>` | Revokes multiple leases and refunds unused calls |
 | `keylease help` · `keylease --version` | Help / version |
@@ -562,11 +565,82 @@ resulting on-chain escrow; if the price changed between those steps, the session
 records the on-chain amount and acquisition warns about the mismatch. Existing
 session files without these optional fields remain valid.
 
-`keylease sessions` lists the stored service, lease ID, cost, expiry, and
-whether the lease is active or expired. Add `--json` for machine-readable
-output, or `--prune` to remove expired entries. `status --lease` shows the
-on-chain escrow total and cost per call. If the session store is missing,
-acquire a lease first; if it is corrupt, back it up or repair it before retrying.
+`keylease sessions` lists the stored service, lease ID, calls limit, remaining
+calls when known, cost, expiry, and whether the lease is active or expired. Add
+`--json` for machine-readable output, `--prune` to remove expired entries, or
+`--remove <id>` to forget a specific lease before it expires (for example, after
+a compromise or a cancellation). `--remove` searches every service in the store,
+accepts repeated or comma-separated IDs, writes through the locked store path,
+and reports which IDs were removed and which were not found. `--prune` cannot be
+combined with `--remove`. `status --lease` shows the on-chain escrow total and
+cost per call. If the session store is missing, acquire a lease first; if it is
+corrupt, back it up or repair it before retrying.
+
+#### `keylease sessions --json` schema (version 1)
+
+`keylease sessions --json` prints one object with a versioned envelope:
+
+```json
+{
+  "schemaVersion": 1,
+  "sessions": [
+    {
+      "service": "weather-api",
+      "lease_id": "42",
+      "calls_limit": 10,
+      "remaining_calls": 7,
+      "price_paid": 10000,
+      "price_per_call": 1000,
+      "expires_at": 1700003600,
+      "status": "active"
+    }
+  ]
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `schemaVersion` | number | Envelope version. Always `1` for this shape; it changes only for breaking changes |
+| `sessions` | array | Stored leases, sorted by `expires_at` ascending, then by `lease_id` (numerically for canonical decimal ids, otherwise as text), then by `service` |
+| `sessions[].service` | string | Service id the lease was acquired for |
+| `sessions[].lease_id` | string | On-chain lease id |
+| `sessions[].calls_limit` | number | Number of calls the lease prepaid |
+| `sessions[].remaining_calls` | number, optional | Calls left on the lease. Present only when the stored session records calls used; omitted otherwise |
+| `sessions[].price_paid` | number, optional | Total escrowed amount in token smallest units. Present when the session recorded it |
+| `sessions[].price_per_call` | number, optional | Price per call in token smallest units. Present when the session recorded it |
+| `sessions[].expires_at` | number | Lease expiry as unix seconds |
+| `sessions[].status` | string | `active` when `expires_at` is in the future for the local clock, otherwise `expired` |
+
+`keylease sessions --remove <id> --json` prints a different shape:
+
+```json
+{
+  "removed": [{ "service": "weather-api", "lease_id": "42" }],
+  "not_found": ["999"]
+}
+```
+
+`removed` lists every removed lease with its service; `not_found` lists the
+requested ids that no service stored. The command exits `0` when it can read the
+store, even if no id matched. A missing or corrupt store still exits `1`.
+
+#### Service registry and provider controls
+
+`keylease services` calls `list_services(start, limit)` and then `get_service`
+for each returned id, so the table shows each service id, active flag and price
+per call. `keylease services list` is accepted as an alias. `--start` is a
+zero-based offset (default `0`) and `--limit` is 1 to 50 (default `50`). An empty
+page prints `(no services registered)` and exits `0`. With `--json` the output is
+`{ "start": n, "limit": n, "services": [{ "service", "provider", "active", "price_per_call", "lease_count" }] }`.
+
+`keylease set-service-active --service <id> --active true|false --secret <key>`
+calls `set_service_active` to pause (`false`) or resume (`true`) a service. The
+`--secret` must belong to the provider that registered the service. `--active`
+accepts only the strict values `true` and `false`. If another account signs, the
+command exits `1` with `error.code = "auth_failure"` and a message that names the
+service and asks for the provider account. An unregistered service exits `1`
+with `error.code = "service_not_found"`. With `--json` a success prints
+`{ "service", "provider", "active", "price_per_call", "lease_count" }`.
 
 #### Environment file merge rule
 

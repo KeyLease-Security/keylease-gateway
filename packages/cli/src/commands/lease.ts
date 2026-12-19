@@ -74,6 +74,8 @@ export interface LeaseSession {
   consumer: string;
   token: string;
   callsLimit: number;
+  /** Calls already consumed, when recorded locally. Optional and never trusted over the chain. */
+  callsUsed?: number;
   /** Total escrowed amount in token smallest units. Optional for legacy sessions. */
   pricePaid?: number;
   /** Amount per call in token smallest units. Optional for legacy sessions. */
@@ -220,6 +222,10 @@ function isLeaseSession(value: unknown): value is LeaseSession {
     typeof session['token'] === 'string' &&
     typeof session['callsLimit'] === 'number' &&
     Number.isFinite(session['callsLimit']) &&
+    (session['callsUsed'] === undefined ||
+      (typeof session['callsUsed'] === 'number' &&
+        Number.isFinite(session['callsUsed']) &&
+        session['callsUsed'] >= 0)) &&
     (session['pricePaid'] === undefined ||
       (typeof session['pricePaid'] === 'number' && Number.isFinite(session['pricePaid']))) &&
     (session['pricePerCall'] === undefined ||

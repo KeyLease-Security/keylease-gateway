@@ -26,6 +26,7 @@ import { elapsedMs, noopLogger, redactUrl, type Logger } from '../logger.js';
  * ```text
  * init(admin, token, gateway)
  * register_service(provider, service, price_per_call) -> Service
+ * set_service_active(provider, service, active)     -> Service
  * quote(service, calls)                              -> i128
  * create_lease(consumer, service, calls, duration)   -> u64   (pulls escrow)
  * use_call(lease_id, count)                          -> Lease (gateway only)
@@ -794,6 +795,26 @@ export class SorobanClient {
       ],
     });
     if (!returnValue) throw new SorobanError('register_service returned no service');
+    return parseServiceState(returnValue);
+  }
+
+  /** Provider-side pause (`active = false`) or resume (`active = true`) of a service. */
+  async setServiceActive(
+    provider: Keypair,
+    service: string,
+    active: boolean,
+  ): Promise<ServiceState> {
+    validateServiceId(service);
+    const { returnValue } = await this.invoke({
+      signer: provider,
+      method: 'set_service_active',
+      args: [
+        nativeToScVal(Address.fromString(provider.publicKey()), { type: 'address' }),
+        nativeToScVal(service, { type: 'string' }),
+        nativeToScVal(active, { type: 'bool' }),
+      ],
+    });
+    if (!returnValue) throw new SorobanError('set_service_active returned no service');
     return parseServiceState(returnValue);
   }
 

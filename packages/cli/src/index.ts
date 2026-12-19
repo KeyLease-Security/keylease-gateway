@@ -34,6 +34,18 @@ import {
   type SessionsDeps,
 } from './commands/sessions.js';
 import {
+  servicesCommand,
+  DEFAULT_SERVICES_LIMIT,
+  MAX_SERVICES_LIMIT,
+  type ServicesArgs,
+  type ServicesDeps,
+} from './commands/services.js';
+import {
+  setServiceActiveCommand,
+  type SetServiceActiveArgs,
+  type SetServiceActiveDeps,
+} from './commands/provider.js';
+import {
   completionsCommand,
   COMPLETION_SHELLS,
   isCompletionShell,
@@ -79,6 +91,8 @@ export type CommandName =
   | 'release'
   | 'whoami'
   | 'sessions'
+  | 'services'
+  | 'set-service-active'
   | 'completions';
 
 export type Invocation =
@@ -94,6 +108,8 @@ export type Invocation =
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'sessions'; args: SessionsArgs }
+  | { command: 'services'; args: ServicesArgs }
+  | { command: 'set-service-active'; args: SetServiceActiveArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
 export interface RunDeps {
@@ -107,6 +123,8 @@ export interface RunDeps {
   release?: unknown;
   whoami?: WhoamiDeps;
   sessions?: SessionsDeps;
+  services?: ServicesDeps;
+  'set-service-active'?: SetServiceActiveDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
   /** Environment consulted for `KEYLEASE_*` config (default: `process.env`). */
@@ -124,6 +142,10 @@ const OPTION_SPEC = {
   duration: { type: 'string' },
   secret: { type: 'string' },
   lease: { type: 'string', multiple: true },
+  remove: { type: 'string', multiple: true },
+  active: { type: 'string' },
+  start: { type: 'string' },
+  limit: { type: 'string' },
   fee: { type: 'string' },
   timeout: { type: 'string' },
   token: { type: 'string' },
@@ -210,6 +232,8 @@ const KNOWN_COMMANDS = [
   'release',
   'whoami',
   'sessions',
+  'services',
+  'set-service-active',
   'completions',
   'help',
   'version',
@@ -261,15 +285,38 @@ function optionalString(values: ParsedOptions, name: keyof ParsedOptions): strin
   return value;
 }
 
-function requireLeaseIds(values: ParsedOptions): string[] {
-  const raw = values.lease;
-  if (raw === undefined) throw new CliError('--lease is required', 'missing_option');
+function splitIdList(raw: string | string[] | undefined, name: keyof ParsedOptions): string[] {
+  if (raw === undefined) return [];
   const valuesToSplit = Array.isArray(raw) ? raw : [raw];
-  const leaseIds = valuesToSplit.flatMap((value) => value.split(',').map((id) => id.trim()));
-  if (leaseIds.some((id) => id.length === 0)) {
-    throw new CliError('--lease must contain non-empty lease IDs', 'invalid_option');
+  const ids = valuesToSplit.flatMap((value) => value.split(',').map((id) => id.trim()));
+  if (ids.some((id) => id.length === 0)) {
+    throw new CliError(`--${name} must contain non-empty lease IDs`, 'invalid_option');
   }
-  return [...new Set(leaseIds)];
+  return [...new Set(ids)];
+}
+
+function requireLeaseIds(values: ParsedOptions): string[] {
+  if (values.lease === undefined) throw new CliError('--lease is required', 'missing_option');
+  return splitIdList(values.lease, 'lease');
+}
+
+function parseStrictBoolean(raw: string, name: keyof ParsedOptions): boolean {
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new CliError(`--${name} must be "true" or "false", got "${raw}"`, 'invalid_option');
+}
+
+function optionalNonNegativeInt(values: ParsedOptions, name: keyof ParsedOptions): number | undefined {
+  const raw = optionalString(values, name);
+  if (raw === undefined) return undefined;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new CliError(`--${name} must be a non-negative integer, got "${raw}"`, 'invalid_option');
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new CliError(`--${name} must be a non-negative integer, got "${raw}"`, 'invalid_option');
+  }
+  return parsed;
 }
 
 function requirePositiveInt(values: ParsedOptions, name: keyof ParsedOptions): number {
@@ -566,9 +613,52 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     }
     case 'sessions': {
       ensureNoPositionals(positionals);
+      const remove = splitIdList(values.remove, 'remove');
+      if (values.prune === true && remove.length > 0) {
+        throw new CliError('--prune cannot be combined with --remove', 'invalid_option');
+      }
       return {
         command: 'sessions',
-        args: { prune: values.prune === true, json: values.json === true },
+        args: {
+          prune: values.prune === true,
+          ...(remove.length > 0 ? { remove } : {}),
+          json: values.json === true,
+        },
+      };
+    }
+    case 'services': {
+      const subcommand = positionals[0];
+      if (subcommand !== undefined && subcommand !== 'list') {
+        throw new CliError(`unexpected argument "${subcommand}"`, 'unexpected_argument');
+      }
+      if (positionals.length > 1) {
+        throw new CliError(`unexpected argument "${positionals[1]}"`, 'unexpected_argument');
+      }
+      const start = optionalNonNegativeInt(values, 'start') ?? 0;
+      const limit = optionalPositiveInt(values, 'limit') ?? DEFAULT_SERVICES_LIMIT;
+      if (limit > MAX_SERVICES_LIMIT) {
+        throw new CliError(
+          `--limit cannot exceed ${MAX_SERVICES_LIMIT}, got ${limit}`,
+          'invalid_option',
+        );
+      }
+      return {
+        command: 'services',
+        args: { ...networkArgs(values), start, limit, json: values.json === true },
+      };
+    }
+    case 'set-service-active': {
+      ensureNoPositionals(positionals);
+      const active = parseStrictBoolean(requireString(values, 'active'), 'active');
+      return {
+        command: 'set-service-active',
+        args: {
+          ...transactionArgs(values),
+          service: requireString(values, 'service'),
+          active,
+          secret: requireString(values, 'secret'),
+          json: values.json === true,
+        },
       };
     }
     case 'completions': {
@@ -595,7 +685,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         : [...KNOWN_COMMANDS, ...knownOptionNames()];
       const suggestions = closestSuggestions(rawCommand, candidates);
       throw new CliError(
-        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions or completions)` +
+        `unknown command "${rawCommand}" (expected acquire, env, status, settle, revoke, release, sessions, services, set-service-active or completions)` +
           formatSuggestion(suggestions),
         'unknown_command',
       );
@@ -616,7 +706,9 @@ Usage:
   ${CLI_NAME} use-call --lease <id> --count <n> --secret <gateway-key> [--json]
   ${CLI_NAME} release --lease <id> --secret <key> [--json]
   ${CLI_NAME} whoami  [--secret <key>] [--json]
-  ${CLI_NAME} sessions [--prune] [--json]
+  ${CLI_NAME} sessions [--prune] [--remove <id> ...] [--json]
+  ${CLI_NAME} services [list] [--start <n>] [--limit <n>] [--json]
+  ${CLI_NAME} set-service-active --service <id> --active true|false --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} completions <shell>
   ${CLI_NAME} help | --version
 
@@ -629,7 +721,9 @@ Commands:
   use-call    Commit served calls on chain as the registered gateway
   release     Release an expired lease to claim the consumer refund
   whoami      Show the resolved network, contract, consumer key and stored leases
-  sessions    List locally stored leases or prune expired entries
+  sessions    List locally stored leases, prune expired entries or forget one lease
+  services    List registered services with their active flag and price per call
+  set-service-active  Pause or resume a service as its provider
   completions Print a bash, zsh or fish completion script
 
 Options:
@@ -652,6 +746,10 @@ Options:
   --rpc <url>          Soroban RPC endpoint override
   --contract <id>      keylease-core contract id override
   --prune              Remove expired sessions (for "sessions")
+  --remove <id>        Forget a stored lease id (repeatable or comma-separated, for "sessions")
+  --start <n>          Zero-based offset of the first service (for "services"; default: 0)
+  --limit <n>          Page size for "services" (1-${MAX_SERVICES_LIMIT}; default: ${DEFAULT_SERVICES_LIMIT})
+  --active <bool>      true to activate or false to pause a service (for "set-service-active")
   --json               Machine-readable JSON output
   --quiet              Suppress human-readable success output (errors still go to stderr)
   --verbose            Print debug diagnostics (network, RPC calls, polling) to stderr
@@ -802,6 +900,13 @@ export async function run(
         return await whoamiCommand(invocation.args, io, deps.whoami);
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
+      case 'services':
+        return await servicesCommand(invocation.args, io, { logger, ...deps.services });
+      case 'set-service-active':
+        return await setServiceActiveCommand(invocation.args, io, {
+          logger,
+          ...deps['set-service-active'],
+        });
       case 'completions':
         return await completionsCommand(invocation.args, io);
     }
