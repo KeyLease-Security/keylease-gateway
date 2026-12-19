@@ -136,7 +136,10 @@ describe('loadConfigFile', () => {
   it('names the file when it is not valid JSON', async () => {
     const path = join(dir, CONFIG_FILE_NAME);
     await writeFile(path, 'nope');
-    await expect(loadConfigFile(dir)).rejects.toThrow(new RegExp(`${path} is not valid JSON`));
+    const escapedPath = path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    await expect(loadConfigFile(dir)).rejects.toThrow(
+      new RegExp(`${escapedPath} is not valid JSON`),
+    );
   });
 });
 

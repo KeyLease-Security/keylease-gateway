@@ -225,7 +225,7 @@ export async function useCallCommand(
     lease = await client.useCalls(args.lease, args.count, gateway);
   } catch (error) {
     const guidance = describeUseCallError(error, args.lease);
-    if (guidance !== null) throw new Error(guidance);
+    if (guidance !== null) throw new Error(guidance, { cause: error });
     throw error;
   }
 

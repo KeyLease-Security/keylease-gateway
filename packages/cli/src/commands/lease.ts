@@ -40,6 +40,11 @@ export interface TransactionArgs extends NetworkArgs {
   timeout?: number | undefined;
 }
 
+export const DEFAULT_LIST_SERVICES_PAGE_SIZE = 50;
+export const MAX_SERVICE_PAGE_SIZE = 50;
+export const DEFAULT_CONSUMER_LEASES_PAGE_SIZE = 50;
+export const DEFAULT_INDEX_TIMEOUT_MS = 30_000;
+
 export interface AcquireArgs extends TransactionArgs {
   service: string;
   calls: number;
@@ -47,6 +52,10 @@ export interface AcquireArgs extends TransactionArgs {
   /** Consumer secret seed; required unless `dryRun` is set. */
   secret?: string | undefined;
   dryRun: boolean;
+  /** Poll `get_consumer_leases` until the newly created lease id appears. */
+  waitForIndex?: boolean;
+  /** Maximum milliseconds to wait for consumer index visibility (default: 30s). */
+  indexTimeoutMs?: number;
   json: boolean;
   quiet?: boolean;
 }
@@ -62,8 +71,9 @@ export interface EnvArgs {
 }
 
 export interface QuoteArgs extends NetworkArgs {
-  service: string;
+  service?: string | undefined;
   calls: number;
+  all?: boolean | undefined;
   json: boolean;
 }
 
@@ -188,13 +198,14 @@ export interface AcquireDeps {
   createClient?: (args: AcquireArgs) => AcquireClient;
   store?: SessionStore;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   readSecretFromStdin?: () => Promise<string>;
   /** `--verbose` diagnostics for the default Soroban client. */
   logger?: Logger;
 }
 
 type AcquireClient = Pick<SorobanClient, 'createLease'> &
-  Partial<Pick<SorobanClient, 'quote' | 'getLeaseState'>>;
+  Partial<Pick<SorobanClient, 'quote' | 'getLeaseState' | 'getConsumerLeases'>>;
 
 export interface EnvDeps {
   store?: SessionStore;
@@ -204,8 +215,12 @@ export interface EnvDeps {
   now?: () => number;
 }
 
+export type QuoteClient = Pick<SorobanClient, 'quote'> &
+  Partial<Pick<SorobanClient, 'listServices' | 'getService'>>;
+
 export interface QuoteDeps {
-  createClient?: (args: QuoteArgs) => Pick<SorobanClient, 'quote'>;
+  createClient?: (args: QuoteArgs) => QuoteClient;
+  pageSize?: number;
   /** `--verbose` diagnostics for the default Soroban client. */
   logger?: Logger;
 }
@@ -507,7 +522,12 @@ async function restrictEnvFile(
   }
 }
 
-function renderAcquireOutput(session: LeaseSession, io: CliIo, json: boolean): void {
+function renderAcquireOutput(
+  session: LeaseSession,
+  io: CliIo,
+  json: boolean,
+  indexed?: boolean,
+): void {
   if (json) {
     io.out(
       JSON.stringify(
@@ -522,6 +542,7 @@ function renderAcquireOutput(session: LeaseSession, io: CliIo, json: boolean): v
           expires_at: session.expiresAt,
           tx_hash: session.txHash,
           session_token: session.token,
+          ...(indexed === undefined ? {} : { indexed }),
         },
         null,
         2,
@@ -537,8 +558,58 @@ function renderAcquireOutput(session: LeaseSession, io: CliIo, json: boolean): v
   if (session.pricePerCall !== undefined) io.out(`  price/call : ${session.pricePerCall}`);
   io.out(`  expires at : ${new Date(session.expiresAt * 1000).toISOString()}`);
   if (session.txHash) io.out(`  tx hash    : ${session.txHash}`);
+  if (indexed !== undefined) io.out(`  indexed    : ${indexed ? 'yes' : 'no (timed out)'}`);
   io.out('');
   io.out(`  Authorization: Bearer ${session.token}`);
+}
+
+const INITIAL_INDEX_POLL_MS = 250;
+const MAX_INDEX_POLL_MS = 4_000;
+
+async function isLeaseVisibleInConsumerIndex(
+  client: AcquireClient,
+  consumerAddress: string,
+  leaseId: string,
+): Promise<boolean> {
+  if (!client.getConsumerLeases) {
+    throw new Error('contract client does not support getConsumerLeases');
+  }
+  const pageSize = DEFAULT_CONSUMER_LEASES_PAGE_SIZE;
+  let start = 0;
+  for (;;) {
+    const page = await client.getConsumerLeases(consumerAddress, start, pageSize);
+    if (page.includes(leaseId)) return true;
+    if (page.length < pageSize) return false;
+    start += page.length;
+  }
+}
+
+async function waitForLeaseIndex(
+  client: AcquireClient,
+  consumerAddress: string,
+  leaseId: string,
+  timeoutMs: number,
+  now: () => number,
+  sleep: (ms: number) => Promise<void>,
+): Promise<boolean> {
+  const startedAt = now();
+  let delayMs = INITIAL_INDEX_POLL_MS;
+  let sleptMs = 0;
+
+  for (;;) {
+    if (await isLeaseVisibleInConsumerIndex(client, consumerAddress, leaseId)) {
+      return true;
+    }
+    const elapsedMs = Math.max(now() - startedAt, sleptMs);
+    const remainingMs = timeoutMs - elapsedMs;
+    if (remainingMs <= 0) {
+      return false;
+    }
+    const waitMs = Math.min(delayMs, remainingMs);
+    await sleep(waitMs);
+    sleptMs += waitMs;
+    delayMs = Math.min(delayMs * 2, MAX_INDEX_POLL_MS);
+  }
 }
 
 interface DryRunSummary {
@@ -690,7 +761,29 @@ export async function acquireCommand(
   };
 
   await store.save(session);
-  renderAcquireOutput(session, io, args.json);
+
+  if (!args.waitForIndex) {
+    renderAcquireOutput(session, io, args.json);
+    return 0;
+  }
+
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const timeoutMs = args.indexTimeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS;
+  const indexed = await waitForLeaseIndex(
+    client,
+    consumer.publicKey(),
+    result.leaseId,
+    timeoutMs,
+    now,
+    sleep,
+  );
+  renderAcquireOutput(session, io, args.json, indexed);
+  if (!indexed) {
+    io.err(
+      `timed out waiting for lease ${result.leaseId} to appear in consumer leases index after ${timeoutMs}ms`,
+    );
+    return 1;
+  }
   return 0;
 }
 
@@ -924,7 +1017,7 @@ export function formatTokenAmount(smallestUnits: number): string {
   return `${rendered === '' ? '0' : rendered} XLM`;
 }
 
-function defaultQuoteClient(args: QuoteArgs, logger?: Logger): Pick<SorobanClient, 'quote'> {
+function defaultQuoteClient(args: QuoteArgs, logger?: Logger): QuoteClient {
   return SorobanClient.fromEnv({
     KEYLEASE_NETWORK: args.network,
     KEYLEASE_RPC_URL: args.rpc,
@@ -932,8 +1025,142 @@ function defaultQuoteClient(args: QuoteArgs, logger?: Logger): Pick<SorobanClien
   }, undefined, { logger });
 }
 
+interface QuoteAllEntry {
+  service: string;
+  calls: number;
+  active: boolean;
+  status: 'active' | 'inactive' | 'error';
+  price?: number;
+  amount?: string;
+  error?: string;
+}
+
+interface QuoteAllError {
+  service: string;
+  error: string;
+}
+
+async function listAllServiceIds(client: QuoteClient, pageSize: number): Promise<string[]> {
+  if (!client.listServices) {
+    throw new Error('contract client does not support listServices');
+  }
+  const boundedPageSize = Math.max(1, Math.min(MAX_SERVICE_PAGE_SIZE, pageSize));
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  let start = 0;
+
+  for (;;) {
+    const page = await client.listServices(start, boundedPageSize);
+    let added = 0;
+    for (const id of page) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+        added += 1;
+      }
+    }
+    if (page.length < boundedPageSize || added === 0) break;
+    start += page.length;
+  }
+
+  return ids;
+}
+
+async function quoteAllCommand(
+  args: QuoteArgs,
+  io: CliIo,
+  client: QuoteClient,
+  pageSize: number,
+): Promise<number> {
+  const serviceIds = await listAllServiceIds(client, pageSize);
+
+  if (serviceIds.length === 0) {
+    if (args.json) {
+      io.out(JSON.stringify({ calls: args.calls, asset: 'XLM', services: [], errors: [] }, null, 2));
+    } else {
+      io.out('No registered services found.');
+    }
+    return 0;
+  }
+
+  const entries: QuoteAllEntry[] = [];
+  const errors: QuoteAllError[] = [];
+
+  for (const serviceId of serviceIds) {
+    try {
+      let active = true;
+      if (client.getService) {
+        const info = await client.getService(serviceId);
+        active = info.active;
+      }
+      if (!active) {
+        entries.push({
+          service: serviceId,
+          calls: args.calls,
+          active: false,
+          status: 'inactive',
+        });
+        continue;
+      }
+      const price = await client.quote(serviceId, args.calls);
+      entries.push({
+        service: serviceId,
+        calls: args.calls,
+        active: true,
+        status: 'active',
+        price,
+        amount: formatTokenAmount(price),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push({ service: serviceId, error: message });
+      entries.push({
+        service: serviceId,
+        calls: args.calls,
+        active: true,
+        status: 'error',
+        error: message,
+      });
+    }
+  }
+
+  if (args.json) {
+    io.out(
+      JSON.stringify(
+        {
+          calls: args.calls,
+          asset: 'XLM',
+          services: entries,
+          errors,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    io.out(`Quotes for ${args.calls} call${args.calls === 1 ? '' : 's'} per service:`);
+    for (const entry of entries) {
+      if (entry.status === 'inactive') {
+        io.out(`  ${entry.service}: inactive (skipped)`);
+      } else if (entry.status === 'error') {
+        io.out(`  ${entry.service}: ERROR (${entry.error})`);
+      } else {
+        io.out(`  ${entry.service}: ${entry.price} (${entry.amount})`);
+      }
+    }
+    if (errors.length > 0) {
+      io.err(`Failed to quote ${errors.length} service${errors.length === 1 ? '' : 's'}:`);
+      for (const failure of errors) {
+        io.err(`  ${failure.service}: ${failure.error}`);
+      }
+    }
+  }
+
+  return errors.length > 0 ? 1 : 0;
+}
+
 /**
- * `keylease quote --service <id> --calls <n>`
+ * `keylease quote --service <id> --calls <n>` or `keylease quote --all [--calls <n>]`
  *
  * Simulates the contract's read-only `quote` view so callers can price a batch
  * before signing a `create_lease` transaction. Prices are token smallest units.
@@ -944,7 +1171,17 @@ export async function quoteCommand(
   deps: QuoteDeps = {},
 ): Promise<number> {
   const createClient = deps.createClient ?? ((a: QuoteArgs) => defaultQuoteClient(a, deps.logger));
-  const price = await createClient(args).quote(args.service, args.calls);
+  const client = createClient(args);
+
+  if (args.all) {
+    return quoteAllCommand(args, io, client, deps.pageSize ?? DEFAULT_LIST_SERVICES_PAGE_SIZE);
+  }
+
+  if (!args.service) {
+    throw new CliError('--service is required unless --all is specified', 'missing_option');
+  }
+
+  const price = await client.quote(args.service, args.calls);
 
   if (args.json) {
     io.out(

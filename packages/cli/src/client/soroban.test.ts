@@ -1,9 +1,10 @@
-import { BASE_FEE, Keypair, nativeToScVal } from '@stellar/stellar-sdk';
+import { BASE_FEE, Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ContractCallError,
   LeaseNotFoundError,
   SorobanClient,
+  SorobanError,
   mapContractError,
   parseLeaseId,
   parseLeaseState,
@@ -716,5 +717,49 @@ describe('SorobanClient.fromEnv', () => {
         factory,
       ),
     ).toThrow(/KEYLEASE_NETWORK/);
+  });
+});
+
+describe('SorobanClient.getConsumerLeases', () => {
+  it('simulates get_consumer_leases with Address, u32 start and u32 limit and parses Vec<u64>', async () => {
+    const server = {
+      simulateTransaction: async () => ({
+        _parsed: true,
+        id: '1',
+        latestLedger: 1,
+        events: [],
+        result: {
+          retval: xdr.ScVal.scvVec([
+            nativeToScVal(7n, { type: 'u64' }),
+            nativeToScVal(12n, { type: 'u64' }),
+          ]),
+        },
+      }),
+    } as unknown as SorobanRpc;
+
+    const client = new SorobanClient({
+      server,
+      contractId: 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+    });
+
+    await expect(client.getConsumerLeases(consumer.publicKey(), 0, 25)).resolves.toEqual(['7', '12']);
+  });
+
+  it('rejects invalid consumer address and pagination bounds locally', async () => {
+    const server = {
+      simulateTransaction: async () => {
+        throw new Error('should not simulate');
+      },
+    } as unknown as SorobanRpc;
+    const client = new SorobanClient({
+      server,
+      contractId: 'CC2YHTV3ZOFZJGQ5ACJAZRY46JDAF4ZUWOBMFZTSMQAFIW4UOXDA3KRC',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+    });
+
+    await expect(client.getConsumerLeases('not-a-key')).rejects.toThrow(SorobanError);
+    await expect(client.getConsumerLeases(consumer.publicKey(), -1, 10)).rejects.toThrow(SorobanError);
+    await expect(client.getConsumerLeases(consumer.publicKey(), 0, 0)).rejects.toThrow(SorobanError);
   });
 });

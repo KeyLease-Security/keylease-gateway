@@ -52,7 +52,8 @@ async function expectGolden(name: string, output: string[]): Promise<void> {
   const fixture = new URL(`../../test/golden/${name}.txt`, import.meta.url);
   const actual = normalize(output);
   if (process.env['UPDATE_GOLDEN'] === '1') await writeFile(fixture, actual);
-  await expect(readFile(fixture, 'utf8')).resolves.toBe(actual);
+  const expected = (await readFile(fixture, 'utf8')).replace(/\r\n/g, '\n');
+  expect(expected).toBe(actual);
 }
 
 describe('human-readable command output', () => {

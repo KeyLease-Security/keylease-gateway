@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import {
   acquireCommand,
+  DEFAULT_INDEX_TIMEOUT_MS,
   envCommand,
   quoteCommand,
   type AcquireArgs,
@@ -29,7 +30,13 @@ import {
 } from './commands/lifecycle.js';
 import { whoamiCommand, type WhoamiArgs, type WhoamiDeps } from './commands/config.js';
 import {
+  exportSessionsCommand,
+  importSessionsCommand,
   sessionsCommand,
+  type ExportSessionsArgs,
+  type ExportSessionsDeps,
+  type ImportSessionsArgs,
+  type ImportSessionsDeps,
   type SessionsArgs,
   type SessionsDeps,
 } from './commands/sessions.js';
@@ -79,6 +86,8 @@ export type CommandName =
   | 'release'
   | 'whoami'
   | 'sessions'
+  | 'export-sessions'
+  | 'import-sessions'
   | 'completions';
 
 export type Invocation =
@@ -94,6 +103,8 @@ export type Invocation =
   | { command: 'release'; args: ReleaseArgs }
   | { command: 'whoami'; args: WhoamiArgs }
   | { command: 'sessions'; args: SessionsArgs }
+  | { command: 'export-sessions'; args: ExportSessionsArgs }
+  | { command: 'import-sessions'; args: ImportSessionsArgs }
   | { command: 'completions'; args: CompletionsArgs };
 
 export interface RunDeps {
@@ -107,6 +118,8 @@ export interface RunDeps {
   release?: unknown;
   whoami?: WhoamiDeps;
   sessions?: SessionsDeps;
+  'export-sessions'?: ExportSessionsDeps;
+  'import-sessions'?: ImportSessionsDeps;
   /** Directory holding `.keyleaserc.json` (default: `process.cwd()`). */
   cwd?: string;
   /** Environment consulted for `KEYLEASE_*` config (default: `process.env`). */
@@ -126,6 +139,11 @@ const OPTION_SPEC = {
   lease: { type: 'string', multiple: true },
   fee: { type: 'string' },
   timeout: { type: 'string' },
+  'index-timeout': { type: 'string' },
+  'wait-for-index': { type: 'boolean' },
+  'include-tokens': { type: 'boolean' },
+  output: { type: 'string' },
+  replace: { type: 'boolean' },
   token: { type: 'string' },
   network: { type: 'string' },
   rpc: { type: 'string' },
@@ -310,6 +328,39 @@ function requireDuration(values: ParsedOptions): number {
   return duration;
 }
 
+function parseIndexTimeoutMs(values: ParsedOptions): number | undefined {
+  const raw = optionalString(values, 'index-timeout');
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const msMatch = /^([0-9]+)ms$/i.exec(trimmed);
+  if (msMatch) {
+    const ms = Number(msMatch[1]);
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      throw new CliError(`--index-timeout must be a positive duration, got "${raw}"`, 'invalid_option');
+    }
+    return ms;
+  }
+  const sMatch = /^([0-9]+(?:\.[0-9]+)?)s$/i.exec(trimmed);
+  if (sMatch) {
+    const ms = Math.round(Number(sMatch[1]) * 1000);
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      throw new CliError(`--index-timeout must be a positive duration, got "${raw}"`, 'invalid_option');
+    }
+    return ms;
+  }
+  if (/^[0-9]+$/.test(trimmed)) {
+    const ms = Number(trimmed);
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      throw new CliError(`--index-timeout must be a positive duration, got "${raw}"`, 'invalid_option');
+    }
+    return ms;
+  }
+  throw new CliError(
+    `--index-timeout must be a positive duration (e.g. 30s, 500ms, or milliseconds), got "${raw}"`,
+    'invalid_option',
+  );
+}
+
 function validateRpcUrl(url: string): void {
   // Validate RPC URL at parse time to catch typos early
   let parsed: URL;
@@ -439,6 +490,7 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
           'invalid_option',
         );
       }
+      const indexTimeoutMs = parseIndexTimeoutMs(values);
       const args: AcquireArgs = {
         ...transactionArgs(values),
         service: serviceFrom(values, options),
@@ -446,6 +498,8 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         duration,
         secret,
         dryRun,
+        waitForIndex: values['wait-for-index'] === true,
+        indexTimeoutMs: indexTimeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS,
         json: values.json === true,
         quiet: values.quiet === true,
       };
@@ -453,12 +507,28 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
     }
     case 'quote': {
       ensureNoPositionals(positionals);
+      const all = values.all === true;
+      if (all && optionalString(values, 'service') !== undefined) {
+        throw new CliError('--service cannot be used with --all', 'invalid_option');
+      }
+      if (all) {
+        return {
+          command: 'quote',
+          args: {
+            ...networkArgs(values),
+            all: true,
+            calls: optionalPositiveInt(values, 'calls') ?? 1,
+            json: values.json === true,
+          },
+        };
+      }
       return {
         command: 'quote',
         args: {
           ...networkArgs(values),
           service: requireString(values, 'service'),
           calls: requirePositiveInt(values, 'calls'),
+          all: false,
           json: values.json === true,
         },
       };
@@ -571,6 +641,28 @@ export function parseArgv(argv: string[], options: ParseOptions = {}): Invocatio
         args: { prune: values.prune === true, json: values.json === true },
       };
     }
+    case 'export-sessions': {
+      ensureNoPositionals(positionals);
+      return {
+        command: 'export-sessions',
+        args: {
+          includeTokens: values['include-tokens'] === true,
+          output: optionalString(values, 'output'),
+          json: values.json === true,
+        },
+      };
+    }
+    case 'import-sessions': {
+      ensureNoPositionals(positionals);
+      return {
+        command: 'import-sessions',
+        args: {
+          file: requireString(values, 'file'),
+          replace: values.replace === true,
+          json: values.json === true,
+        },
+      };
+    }
     case 'completions': {
       const shell = positionals[0];
       if (shell === undefined) {
@@ -607,9 +699,9 @@ export function renderHelp(): string {
   return `${CLI_NAME} ${CLI_VERSION} - Soroban lease manager for KeyLease gateways
 
 Usage:
-  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>]
+  ${CLI_NAME} acquire --service <id> --calls <count> --duration <secs> --secret <key> [--fee <stroops>] [--timeout <seconds>] [--wait-for-index] [--index-timeout <duration>]
+  ${CLI_NAME} quote   (--service <id> --calls <count> | --all [--calls <count>])
   ${CLI_NAME} env     --service <id> [--file <path>]
-  ${CLI_NAME} env     --unset [--file <path>]
   ${CLI_NAME} status  --lease <id> | --token <session-token> [--check-chain] | --all
   ${CLI_NAME} settle  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
   ${CLI_NAME} revoke  --lease <id>[,<id>...] [--lease <id> ...] --secret <key> [--fee <stroops>] [--timeout <seconds>]
@@ -621,41 +713,49 @@ Usage:
   ${CLI_NAME} help | --version
 
 Commands:
-  acquire     Prepay a lease in keylease-core escrow and mint a session bearer token
-  env         Write the temporary session keys of an acquired lease into a local .env
-  status      Inspect an on-chain lease, or verify a session token offline
-  settle      Settle an expired/exhausted lease: pay the provider, refund the consumer
-  revoke      End a lease early and refund its unused calls
-  use-call    Commit served calls on chain as the registered gateway
-  release     Release an expired lease to claim the consumer refund
-  whoami      Show the resolved network, contract, consumer key and stored leases
-  sessions    List locally stored leases or prune expired entries
-  completions Print a bash, zsh or fish completion script
+  acquire          Prepay a lease in keylease-core escrow and mint a session bearer token
+  quote            Quote call prices for a service or every registered service (--all)
+  env              Write the temporary session keys of an acquired lease into a local .env
+  status           Inspect an on-chain lease, or verify a session token offline
+  settle           Settle an expired/exhausted lease: pay the provider, refund the consumer
+  revoke           End a lease early and refund its unused calls
+  use-call         Commit served calls on chain as the registered gateway
+  release          Release an expired lease to claim the consumer refund
+  whoami           Show the resolved network, contract, consumer key and stored leases
+  sessions         List locally stored leases or prune expired entries
+  export-sessions  Export non-expired stored sessions to stdout or --output <path>
+  import-sessions  Validate and merge exported sessions from --file <path>
+  completions      Print a bash, zsh or fish completion script
 
 Options:
-  --service <id>       Service identifier the lease is scoped to (default: .keyleaserc.json);
-                       --service, --secret, --rpc and --contract reject empty values as missing
-  --calls <count>      Number of API calls the lease authorises
-  --duration <secs>    Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)
-  --secret <key>       Stellar secret seed (S...) of the consumer account
-  --lease <id>         On-chain lease id (repeatable or comma-separated for settle/revoke)
-  --fee <stroops>      Transaction inclusion fee in stroops (positive integer)
-  --timeout <seconds>  Transaction envelope timeout (positive integer; default: 60)
-  --dry-run            Quote the price of --calls without signing or submitting
-  --lease <id>         On-chain lease id (decimal u64)
-  --token <token>      Session bearer token to verify offline
-  --check-chain        Check the token's current lease over Soroban RPC
-  --all                Summarise usage of every stored unexpired lease (for "status")
-  --file <path>        Target env file for "env" (default: .env)
-  --unset              Remove the KeyLease session keys from the env file (for "env")
-  --network <name>     testnet | mainnet | local (default: testnet)
-  --rpc <url>          Soroban RPC endpoint override
-  --contract <id>      keylease-core contract id override
-  --prune              Remove expired sessions (for "sessions")
-  --json               Machine-readable JSON output
-  --quiet              Suppress human-readable success output (errors still go to stderr)
-  --verbose            Print debug diagnostics (network, RPC calls, polling) to stderr
-  -h, --help           Show this help
+  --service <id>              Service identifier the lease is scoped to (default: .keyleaserc.json);
+                              --service, --secret, --rpc and --contract reject empty values as missing
+  --calls <count>             Number of API calls the lease authorises
+  --duration <secs>           Lease lifetime in seconds (min: ${MIN_DURATION_SECONDS}, max: ${MAX_DURATION_SECONDS} / 365 days)
+  --secret <key>              Stellar secret seed (S...) of the consumer account
+  --lease <id>                On-chain lease id (repeatable or comma-separated for settle/revoke)
+  --fee <stroops>             Transaction inclusion fee in stroops (positive integer)
+  --timeout <seconds>         Transaction envelope timeout (positive integer; default: 60)
+  --wait-for-index            Wait until the acquired lease appears in consumer leases index
+  --index-timeout <duration>  Indexer wait timeout (e.g. 30s, 500ms; default: 30s)
+  --dry-run                   Quote the price of --calls without signing or submitting
+  --lease <id>                On-chain lease id (decimal u64)
+  --token <token>             Session bearer token to verify offline
+  --check-chain               Check the token's current lease over Soroban RPC
+  --all                       Summarise usage of stored unexpired leases (status) or quote all services (quote)
+  --file <path>               Target env file for "env" (default: .env) or input JSON for "import-sessions"
+  --output <path>             Destination file path for "export-sessions" (requires 0600 or narrower permissions)
+  --include-tokens            Include unredacted session tokens when running "export-sessions"
+  --replace                   Allow "import-sessions" to overwrite existing lease IDs
+  --unset                     Remove the KeyLease session keys from the env file (for "env")
+  --network <name>            testnet | mainnet | local (default: testnet)
+  --rpc <url>                 Soroban RPC endpoint override
+  --contract <id>             keylease-core contract id override
+  --prune                     Remove expired sessions (for "sessions")
+  --json                      Machine-readable JSON output
+  --quiet                     Suppress human-readable success output (errors still go to stderr)
+  --verbose                   Print debug diagnostics (network, RPC calls, polling) to stderr
+  -h, --help                  Show this help
 
 Error reference:
   Contract error codes (Error(n)), their causes and fixes:
@@ -802,6 +902,10 @@ export async function run(
         return await whoamiCommand(invocation.args, io, deps.whoami);
       case 'sessions':
         return await sessionsCommand(invocation.args, io, deps.sessions);
+      case 'export-sessions':
+        return await exportSessionsCommand(invocation.args, io, deps['export-sessions']);
+      case 'import-sessions':
+        return await importSessionsCommand(invocation.args, io, deps['import-sessions']);
       case 'completions':
         return await completionsCommand(invocation.args, io);
     }

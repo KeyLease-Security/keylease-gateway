@@ -17,6 +17,10 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- CLI (`@keylease/cli`): added `keylease export-sessions`,
+  `keylease import-sessions`, `keylease quote --all`, and
+  `keylease acquire --wait-for-index [--index-timeout <duration>]`
+  (#249, #250, #251, #254).
 - `docs/contract-errors.md`: every contract error code 1–16 with its exact
   variant name, typical cause, fix and CLI message, and which errors the CLI
   checks locally. Linked from the README contract error section, the

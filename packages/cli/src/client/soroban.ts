@@ -830,6 +830,32 @@ export class SorobanClient {
     return native.map((s) => String(s));
   }
 
+  /**
+   * Paginates lease IDs owned by `consumer` via `get_consumer_leases(consumer, start, limit)`.
+   * Returns decimal lease ID strings for the requested page.
+   */
+  async getConsumerLeases(consumer: string, start = 0, limit = 50): Promise<string[]> {
+    if (!StrKey.isValidEd25519PublicKey(consumer)) {
+      throw new SorobanError(`invalid consumer address "${consumer}": expected a Stellar G... account`);
+    }
+    if (!Number.isInteger(start) || start < 0) {
+      throw new SorobanError(`start must be a non-negative integer, got ${start}`);
+    }
+    if (!Number.isInteger(limit) || limit <= 0) {
+      throw new SorobanError(`limit must be a positive integer, got ${limit}`);
+    }
+    const retval = await this.simulate('get_consumer_leases', [
+      new Address(consumer).toScVal(),
+      nativeToScVal(start, { type: 'u32' }),
+      nativeToScVal(limit, { type: 'u32' }),
+    ]);
+    const native = scValToNative(retval);
+    if (!Array.isArray(native)) {
+      throw new SorobanError('get_consumer_leases did not return a Vec<u64>');
+    }
+    return native.map((entry) => parseLeaseId(String(entry)).toString());
+  }
+
   /** Price of `calls` calls on `service`, in token smallest units. */
   async quote(service: string, calls: number): Promise<number> {
     validateServiceId(service);

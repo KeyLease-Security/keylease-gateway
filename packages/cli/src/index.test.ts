@@ -639,6 +639,93 @@ describe('parseArgv', () => {
     expect(after).toEqual(before);
     expect(after.command).toBe('quote');
   });
+
+  it('parses quote --all and rejects combining --all with --service', () => {
+    expect(parseArgv(['quote', '--all', '--json'])).toMatchObject({
+      command: 'quote',
+      args: { all: true, calls: 1, json: true },
+    });
+    expect(parseArgv(['quote', '--all', '--calls', '5'])).toMatchObject({
+      command: 'quote',
+      args: { all: true, calls: 5, json: false },
+    });
+    expectCliError(
+      () => parseArgv(['quote', '--all', '--service', 'weather-api']),
+      'invalid_option',
+    );
+  });
+
+  it('parses acquire --wait-for-index and --index-timeout', () => {
+    expect(
+      parseArgv([
+        'acquire',
+        '--service',
+        'weather-api',
+        '--calls',
+        '5',
+        '--duration',
+        '60',
+        '--secret',
+        SECRET,
+        '--wait-for-index',
+        '--index-timeout',
+        '15s',
+      ]),
+    ).toMatchObject({
+      command: 'acquire',
+      args: { waitForIndex: true, indexTimeoutMs: 15_000 },
+    });
+    expect(
+      parseArgv([
+        'acquire',
+        '--service',
+        'weather-api',
+        '--calls',
+        '5',
+        '--duration',
+        '60',
+        '--secret',
+        SECRET,
+        '--wait-for-index',
+        '--index-timeout',
+        '500ms',
+      ]),
+    ).toMatchObject({
+      command: 'acquire',
+      args: { waitForIndex: true, indexTimeoutMs: 500 },
+    });
+    expectCliError(
+      () =>
+        parseArgv([
+          'acquire',
+          '--service',
+          'weather-api',
+          '--calls',
+          '5',
+          '--duration',
+          '60',
+          '--secret',
+          SECRET,
+          '--index-timeout',
+          '0',
+        ]),
+      'invalid_option',
+    );
+  });
+
+  it('parses export-sessions and import-sessions flags', () => {
+    expect(
+      parseArgv(['export-sessions', '--include-tokens', '--output', 'sessions.json']),
+    ).toEqual({
+      command: 'export-sessions',
+      args: { includeTokens: true, output: 'sessions.json', json: false },
+    });
+    expect(parseArgv(['import-sessions', '--file', 'sessions.json', '--replace', '--json'])).toEqual({
+      command: 'import-sessions',
+      args: { file: 'sessions.json', replace: true, json: true },
+    });
+    expectCliError(() => parseArgv(['import-sessions']), 'missing_option');
+  });
 });
 
 describe('renderHelp', () => {
@@ -1102,5 +1189,61 @@ describe('--verbose', () => {
     const logged = [...lines, ...err].join('\n');
     expect(logged).not.toContain(SECRET);
     expect(logged).not.toContain('api-key');
+  });
+
+  it('dispatches export-sessions and import-sessions end-to-end', async () => {
+    const sourceStore = {
+      load: async () => ({
+        'weather-api': [
+          {
+            service: 'weather-api',
+            leaseId: 'lease-export-1',
+            consumer: Keypair.fromSecret(SECRET).publicKey(),
+            token: 'kls1.secret.token',
+            callsLimit: 10,
+            issuedAt: NOW - 10,
+            expiresAt: NOW + 300,
+            txHash: null,
+            network: 'testnet',
+          },
+        ],
+      }),
+      save: async () => {},
+      saveAll: async () => {},
+    };
+    const exportedIo = captureIo();
+    expect(
+      await run(['export-sessions'], exportedIo.io, {
+        'export-sessions': { store: sourceStore, now: () => NOW_MS },
+      }),
+    ).toBe(0);
+    const envelopeJson = exportedIo.out.join('\n');
+    expect(envelopeJson).not.toContain('kls1.secret.token');
+
+    const saved: Record<string, LeaseSession[]> = {};
+    const destStore = {
+      load: async () => saved,
+      save: async () => {},
+      saveAll: async (next: Record<string, LeaseSession[]>) => {
+        Object.assign(saved, next);
+      },
+    };
+    const importedIo = captureIo();
+    expect(
+      await run(['import-sessions', '--file', 'in-memory.json', '--json'], importedIo.io, {
+        'import-sessions': {
+          store: destStore,
+          now: () => NOW_MS,
+          readFile: async () => envelopeJson,
+        },
+      }),
+    ).toBe(0);
+    expect(JSON.parse(importedIo.out.join('\n'))).toEqual({
+      imported: 1,
+      replaced: 0,
+      skippedExpired: 0,
+      total: 1,
+    });
+    expect(saved['weather-api']?.[0]?.leaseId).toBe('lease-export-1');
   });
 });
