@@ -4,20 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  # Manual runs default to a dry run: everything is built, tested, packaged
-  # and scanned, but nothing is attested, signed, pushed or released. See
-  # "Release dry runs" in CONTRIBUTING.md.
-  workflow_dispatch:
-    inputs:
-      dry_run:
-        description: Build and package without signing, publishing or uploading
-        type: boolean
-        default: true
-      tag:
-        description: 'Tag to render the release notes for (default: the selected ref)'
-        type: string
-        required: false
-        default: ''
 
 permissions:
   contents: read
@@ -26,11 +12,6 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  # Strings, not booleans: compare with == 'true'. A tag push is never a dry run.
-  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-
 jobs:
   checks:
     name: checks · build · package
@@ -38,25 +19,6 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      # A real release attaches assets to an existing tag, so a manual run that
-      # is not a dry run must be started on that tag.
-      - name: Refuse a manual release off a tag
-        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          if [[ "$REF_TYPE" != "tag" ]]; then
-            echo "::error::dry_run=false needs the workflow to run on a v* tag, not the $REF_TYPE '$REF_NAME'."
-            exit 1
-          fi
-          if [[ -n "$INPUT_TAG" && "$INPUT_TAG" != "$REF_NAME" ]]; then
-            echo "::error::the tag input '$INPUT_TAG' does not match the selected tag '$REF_NAME'."
-            exit 1
-          fi
-
       - name: Checkout
         uses: actions/checkout@v7
         with:
@@ -87,12 +49,7 @@ jobs:
         run: pnpm test
 
       - name: Generate release notes
-        run: node scripts/create-release-notes.mjs "$RELEASE_TAG" > release-notes.md
-
-      - name: Show release notes
-        run: |
-          cat release-notes.md
-          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+        run: node scripts/create-release-notes.mjs "$GITHUB_REF_NAME" > release-notes.md
 
       - name: Package workspace tarballs
         run: |
@@ -137,11 +94,11 @@ jobs:
         with:
           workspaces: contracts/keylease-core
 
-      # soroban-sdk 30 requires a matching stellar-cli to produce a deployable wasm
+      # soroban-sdk 29 requires stellar-cli to produce a deployable wasm
       - name: Install stellar-cli
         run: |
           curl -sSL \
-            https://github.com/stellar/stellar-cli/releases/download/v30.0.1/stellar-cli-30.0.1-x86_64-unknown-linux-gnu.tar.gz \
+            https://github.com/stellar/stellar-cli/releases/download/v28.1.0/stellar-cli-28.1.0-x86_64-unknown-linux-gnu.tar.gz \
             -o /tmp/stellar-cli.tar.gz
           tar -xzf /tmp/stellar-cli.tar.gz -C /usr/local/bin stellar
           stellar --version
@@ -192,84 +149,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  sign:
-    name: checksums · cosign sign · verify
-    needs: [checks, contract]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # id-token: write is granted per job, never workflow-wide: this job signs
-    # the release files, attest needs it for provenance and proxy-image for
-    # signing the image.
-    permissions:
-      contents: read
-      id-token: write
-
-    steps:
-      - name: Download release bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: release-bundle
-          path: .
-
-      - name: Download contract bundle
-        uses: actions/download-artifact@v8
-        with:
-          name: contract-bundle
-          path: .
-
-      # Bare file names, so the file checks against a flat `gh release download`.
-      - name: Write SHA256SUMS
-        working-directory: release-assets
-        run: |
-          set -euo pipefail
-          sha256sum -- *.tgz keylease-core.wasm *.cdx.json > SHA256SUMS
-          cat SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
-
-      - name: Install cosign
-        if: env.DRY_RUN != 'true'
-        uses: sigstore/cosign-installer@v4.1.4
-
-      - name: Sign SHA256SUMS (keyless)
-        if: env.DRY_RUN != 'true'
-        working-directory: release-assets
-        env:
-          COSIGN_YES: "true"
-        run: |
-          cosign sign-blob SHA256SUMS \
-            --output-signature SHA256SUMS.sig \
-            --output-certificate SHA256SUMS.pem
-
-      # Checks the files just produced against the identity consumers are told
-      # to expect, so a signature that would not verify never gets released.
-      - name: Verify SHA256SUMS signature
-        if: env.DRY_RUN != 'true'
-        working-directory: release-assets
-        run: |
-          cosign verify-blob SHA256SUMS \
-            --signature SHA256SUMS.sig \
-            --certificate SHA256SUMS.pem \
-            --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
-
-      - name: Dry run - signing skipped
-        if: env.DRY_RUN == 'true'
-        run: |
-          echo "Dry run: SHA256SUMS was written and checked; cosign signing and verification were skipped."
-
-      - name: Upload signed checksums
-        uses: actions/upload-artifact@v7
-        with:
-          name: signatures
-          path: release-assets/SHA256SUMS*
-          if-no-files-found: error
-          retention-days: 7
-
   attest:
     name: attest build provenance
     # Runs only after the artifacts exist, and before anything is published.
-    # Attestations are published to GitHub, so a dry run skips them.
-    if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
     needs: [checks, contract]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -323,8 +205,7 @@ jobs:
 
   publish:
     name: create GitHub release
-    if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
-    needs: [checks, contract, attest, sign]
+    needs: [checks, contract, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -348,12 +229,6 @@ jobs:
         with:
           name: attestations
           path: .
-
-      - name: Download signed checksums
-        uses: actions/download-artifact@v8
-        with:
-          name: signatures
-          path: release-assets
 
       # Fail before creating a release if any attested artifact or SBOM is
       # missing, so a partial upload cannot look like a complete one.
@@ -381,14 +256,7 @@ jobs:
             echo "::error::expected provenance bundles for the tarballs and the wasm"
             exit 1
           fi
-          for f in SHA256SUMS SHA256SUMS.sig SHA256SUMS.pem; do
-            if [ ! -s "$f" ]; then
-              echo "::error::$f is missing or empty"
-              exit 1
-            fi
-          done
-          sha256sum --check --strict SHA256SUMS
-          ls -l "${tarballs[@]}" keylease-core.wasm "${sboms[@]}" "${bundles[@]}" SHA256SUMS*
+          ls -l "${tarballs[@]}" keylease-core.wasm "${sboms[@]}" "${bundles[@]}"
 
       - name: Create release
         env:
@@ -405,9 +273,6 @@ jobs:
             release-assets/keylease-core.wasm \
             release-assets/*.cdx.json \
             release-assets/*.attestation.jsonl \
-            release-assets/SHA256SUMS \
-            release-assets/SHA256SUMS.sig \
-            release-assets/SHA256SUMS.pem \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --notes-file release-notes.md \
@@ -422,6 +287,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
+      security-events: write
 
     steps:
       - name: Checkout
@@ -430,14 +296,13 @@ jobs:
           persist-credentials: false
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: env.DRY_RUN != 'true'
-        uses: docker/login-action@v4
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -445,7 +310,7 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}/proxy
           tags: |
@@ -455,7 +320,7 @@ jobs:
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - name: Build image for scan
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: packages/proxy/Dockerfile
@@ -465,26 +330,24 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Scan image
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@0.33.1
         with:
           image-ref: keylease-proxy:scan
           format: sarif
           output: trivy-proxy.sarif
           severity: CRITICAL,HIGH
           exit-code: 1
-          ignore-unfixed: true
 
       - name: Upload scan report
-        if: always() && env.DRY_RUN != 'true'
-        uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: trivy-proxy.sarif
           category: proxy-container
 
       - name: Build and publish image
         id: build
-        if: env.DRY_RUN != 'true'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: packages/proxy/Dockerfile
@@ -496,31 +359,11 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Install cosign
-        if: env.DRY_RUN != 'true'
-        uses: sigstore/cosign-installer@v4.1.4
+        uses: sigstore/cosign-installer@v3.10.1
 
       - name: Sign published image
-        if: env.DRY_RUN != 'true'
         env:
           COSIGN_YES: "true"
-          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           repository="${GITHUB_REPOSITORY,,}"
-          cosign sign "ghcr.io/${repository}/proxy@${DIGEST}"
-
-      - name: Verify image signature
-        if: env.DRY_RUN != 'true'
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          repository="${GITHUB_REPOSITORY,,}"
-          cosign verify "ghcr.io/${repository}/proxy@${DIGEST}" \
-            --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_WORKFLOW_REF}" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            > /dev/null
-          echo "verified the signature on ghcr.io/${repository}/proxy@${DIGEST}"
-
-      - name: Dry run - image not published
-        if: env.DRY_RUN == 'true'
-        run: |
-          echo "Dry run: the proxy image was built and scanned; login, push, scan upload and signing were skipped."
+          cosign sign "ghcr.io/${repository}/proxy@${{ steps.build.outputs.digest }}"

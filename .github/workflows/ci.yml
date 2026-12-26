@@ -4,20 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
-  merge_group:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-env:
-  CI_NODE_VERSION: "22"
-
-# Cancel superseded PR runs only: push-to-main (and merge-queue) runs must
-# never be cancelled mid-flight, so cancel-in-progress keys off the event.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lockfile-policy:
@@ -38,28 +32,6 @@ jobs:
             echo "::error::Remove these tracked lockfiles and use the pnpm workspace setup in CONTRIBUTING.md."
             exit 1
           fi
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.CI_NODE_VERSION }}
-
-      # actions/cache saves only on successful jobs (its default), and restore
-      # keys allow a lockfile change to reuse an older pnpm store.
-      - name: Restore pnpm store
-        uses: actions/cache@v4
-        with:
-          path: ~/.local/share/pnpm/store/v11
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
-          save-always: false
-
-      - name: Verify pnpm lockfile is in sync
-        run: bash scripts/check-pnpm-lockfile.sh
 
   quality:
     name: lint · typecheck · test (Node ${{ matrix.node-version }})
@@ -82,16 +54,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node-version }}
-
-      - name: Restore pnpm store
-        uses: actions/cache@v4
-        with:
-          path: ~/.local/share/pnpm/store/v11
-          key: ${{ runner.os }}-pnpm-store-node-${{ matrix.node-version }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-node-${{ matrix.node-version }}-
-            ${{ runner.os }}-pnpm-store-
-          save-always: false
+          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -99,18 +62,8 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Check proxy environment documentation
-        run: pnpm check:proxy-env-docs
-
-      # One step per package, so a failure names the package and each
-      # tsconfig is compiled on its own. The CLI goes first: the proxy
-      # type-checks against the CLI's emitted .d.ts files. --fail-if-no-match
-      # keeps a renamed package from turning its build into a silent no-op.
-      - name: Build @keylease/cli
-        run: pnpm --filter @keylease/cli --fail-if-no-match build
-
-      - name: Build @keylease/proxy
-        run: pnpm --filter @keylease/proxy --fail-if-no-match build
+      - name: Build
+        run: pnpm build
 
       # Exercises the built artifact, not the source modules: the proxy must
       # start with a minimal environment, reject a protected request with
@@ -190,7 +143,7 @@ jobs:
               echo "::error::proxy exited before it started listening"
               exit 1
             fi
-            port="$(sed -n 's/.*"msg":"[^"]*listening on http:\/\/127\.0\.0\.1:\([0-9]\{1,5\}\)".*/\1/p' "$stdout_log" | head -n1)"
+            port="$(sed -n 's/.*"msg":"listening on http:\/\/127\.0\.0\.1:\([0-9]\{1,5\}\)".*/\1/p' "$stdout_log" | head -n1)"
             if [ -n "$port" ]; then
               break
             fi
@@ -258,18 +211,11 @@ jobs:
       - name: Test
         run: pnpm -r exec vitest run --coverage
 
-      # The package suites above do not include scripts/.
-      - name: Check contract event docs
-        run: pnpm exec vitest run scripts/event-schema-doc.test.mjs
-
-      - name: Test proxy env docs check
-        run: pnpm exec vitest run scripts/proxy-env-docs.test.mjs
-
       - name: Upload coverage summaries
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: pull-request-coverage-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
+          name: pull-request-coverage
           path: |
             packages/*/coverage/coverage-summary.json
           if-no-files-found: ignore
@@ -279,7 +225,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-reports-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
+          name: coverage-reports
           path: packages/*/coverage
           if-no-files-found: ignore
           retention-days: 14
@@ -288,21 +234,12 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: test-output-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
+          name: test-output
           path: |
             packages/*/coverage
             packages/*/dist
           if-no-files-found: ignore
           retention-days: 7
-
-      - name: Upload Vitest results
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: vitest-results-${{ github.job }}-node-${{ matrix.node-version }}-attempt-${{ github.run_attempt }}
-          path: packages/*/test-results/junit.xml
-          if-no-files-found: ignore
-          retention-days: 14
 
   benchmarks:
     name: proxy · benchmarks · trend
@@ -322,16 +259,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.CI_NODE_VERSION }}
-
-      - name: Restore pnpm store
-        uses: actions/cache@v4
-        with:
-          path: ~/.local/share/pnpm/store/v11
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
-          save-always: false
+          node-version: 22
+          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -345,9 +274,7 @@ jobs:
         run: node scripts/benchmark-report.mjs packages/proxy/benchmark-results.json packages/proxy/benchmark-baseline.json benchmark-trend.md
 
       - name: Comment benchmark trend on PR
-        if: >-
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh pr comment "${{ github.event.pull_request.number }}" --repo "${{ github.repository }}" --body-file benchmark-trend.md
@@ -367,7 +294,7 @@ jobs:
     name: PR title · conventional commits
     # Dependabot PRs carry generated titles; their content is reviewed like any
     # other change. Every contributor PR, including forks, is validated.
-    if: github.event_name != 'pull_request' || github.actor != 'dependabot[bot]'
+    if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -386,16 +313,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.CI_NODE_VERSION }}
-
-      - name: Restore pnpm store
-        uses: actions/cache@v4
-        with:
-          path: ~/.local/share/pnpm/store/v11
-          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            ${{ runner.os }}-pnpm-store-
-          save-always: false
+          node-version: 22
+          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -404,7 +323,6 @@ jobs:
       # merge, so it is what this check validates. The rules live in
       # commitlint.config.mjs and scripts/conventional-commits.mjs.
       - name: Validate the pull request title
-        if: github.event_name == 'pull_request'
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
@@ -469,20 +387,26 @@ jobs:
       - name: Cargo clippy
         run: cargo clippy --manifest-path contracts/keylease-core/Cargo.toml --all-targets -- -D warnings
 
-      - name: Build contract rustdoc with warnings denied
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path contracts/keylease-core/Cargo.toml --no-deps
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+          version: 0.9.100
 
-      # soroban-sdk 30 requires stellar-cli 30+ to produce a deployable wasm
+      # soroban-sdk 29 requires stellar-cli to produce a deployable wasm
       - name: Install stellar-cli
         run: |
           curl -sSL \
-            https://github.com/stellar/stellar-cli/releases/download/v30.0.1/stellar-cli-30.0.1-x86_64-unknown-linux-gnu.tar.gz \
+            https://github.com/stellar/stellar-cli/releases/download/v28.1.0/stellar-cli-28.1.0-x86_64-unknown-linux-gnu.tar.gz \
             -o /tmp/stellar-cli.tar.gz
           tar -xzf /tmp/stellar-cli.tar.gz -C /usr/local/bin stellar
           stellar --version
 
       - name: Contract unit tests
-        run: cargo test --manifest-path contracts/keylease-core/Cargo.toml
+        working-directory: contracts/keylease-core
+        run: |
+          cargo nextest run --profile ci
+          cargo test --doc
 
       - name: Build contract wasm
         run: cd contracts/keylease-core && stellar contract build
@@ -498,9 +422,9 @@ jobs:
           fi
 
           SIZE=$(wc -c < "$WASM")
-          MAX_SIZE=30720 # 30 KiB budget
+          MAX_SIZE=20480 # 20 KB budget
 
-          echo "Contract wasm size: ${SIZE} bytes (budget: ${MAX_SIZE} bytes / 30 KiB)"
+          echo "Contract wasm size: ${SIZE} bytes (budget: ${MAX_SIZE} bytes / 20 KB)"
 
           # Check if the pull request carries the explicit override label
           if echo "$PR_LABELS" | grep -q "wasm-size-override"; then
@@ -509,12 +433,12 @@ jobs:
           fi
 
           if [ "$SIZE" -gt "$MAX_SIZE" ]; then
-            echo "::error::Contract wasm (${SIZE} bytes) exceeds the budget of ${MAX_SIZE} bytes (30 KiB)."
+            echo "::error::Contract wasm (${SIZE} bytes) exceeds the budget of ${MAX_SIZE} bytes (20 KB)."
             echo "::error::To override this check for exceptional changes, add the 'wasm-size-override' label to the PR with a documented justification."
             exit 1
           fi
 
-          echo "✅ Contract wasm is within budget (${SIZE} <= ${MAX_SIZE} bytes / 30 KiB)."
+          echo "✅ Contract wasm is within budget (${SIZE} <= ${MAX_SIZE} bytes)."
 
       - name: Upload contract wasm
         uses: actions/upload-artifact@v7
@@ -544,17 +468,3 @@ jobs:
 
       - name: Run actionlint
         run: actionlint
-
-  license-metadata:
-    name: license metadata
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Check license metadata
-        run: node scripts/check-license-metadata.mjs

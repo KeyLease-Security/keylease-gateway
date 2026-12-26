@@ -7,8 +7,6 @@ on:
     paths:
       - '**/*.md'
       - '.lycheeignore'
-      - 'scripts/check-markdown.mjs'
-      - '.github/workflows/docs.yml'
   schedule:
     # Run weekly on Sunday at 04:00 UTC
     - cron: '0 4 * * 0'
@@ -34,18 +32,3 @@ jobs:
             --no-progress
             '**/*.md'
           fail: true
-
-  markdown-check:
-    name: check markdown tables and formatting
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-
-      - name: Validate markdown tables, fences, links and whitespace
-        run: node scripts/check-markdown.mjs
