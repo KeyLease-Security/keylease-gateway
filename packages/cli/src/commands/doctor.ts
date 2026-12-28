@@ -157,7 +157,7 @@ export async function doctorCommand(
   const checks: DoctorCheck[] = [];
   const env = deps.env ?? process.env;
   const nowSeconds = Math.floor((deps.now ?? Date.now)() / 1000);
-  const store = deps.store ?? fileSessionStore(deps.cwd);
+  const store = deps.store ?? fileSessionStore(deps.cwd, { env });
 
   let config: ResolvedConfig | undefined;
   let networkConfigured = false;

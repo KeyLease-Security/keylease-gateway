@@ -799,6 +799,36 @@ converted to v2 on first read. The migration is transparent and saves in v2 form
 
 **Git-ignored:** `.keylease/sessions.json` contains sensitive session tokens and
 is git-ignored. Never commit it or share the tokens with untrusted parties.
+
+**Relocating the store with `KEYLEASE_HOME`:** every session command (`acquire`,
+`env`, `status --all`, `sessions`, `export-sessions`, `import-sessions`,
+`whoami` and `doctor`) resolves the same path from `KEYLEASE_HOME`:
+
+- Unset or empty: `<working directory>/.keylease/sessions.json` (the default).
+- Absolute path: `<KEYLEASE_HOME>/.keylease/sessions.json`.
+- Relative path: resolved against the working directory, so `KEYLEASE_HOME=state`
+  in `/srv/app` uses `/srv/app/state/.keylease/sessions.json`.
+- POSIX only: a leading `~` or `~/` expands to the home directory, so
+  `KEYLEASE_HOME=~/keylease-state` uses `$HOME/keylease-state/.keylease/sessions.json`.
+  A `~user` form is not expanded and stays a literal path segment.
+- Windows: `~` is not expanded; use an absolute or relative path.
+
+The `.keylease` directory is created recursively on the first write (mode
+`0700` on platforms that support POSIX modes). Read-only commands such as
+`sessions`, `status --all`, `env`, `export-sessions` and `whoami` do not create
+it. File permissions stay `0600` for the store and its lock file.
+
+Changing `KEYLEASE_HOME` does not migrate or delete sessions in the previous
+location, and it does not touch them. Copy or re-acquire sessions explicitly if
+you want them in the new directory.
+
+```bash
+# POSIX
+export KEYLEASE_HOME="$HOME/.cache/keylease"
+
+# PowerShell
+$env:KEYLEASE_HOME = "$env:LOCALAPPDATA\keylease"
+```
 ### Configuration file
 
 For the complete `.keyleaserc.json` schema, per-key types and environment equivalents, defaults, precedence, examples, and validation errors, see the [CLI configuration file guide](./docs/config-file.md).

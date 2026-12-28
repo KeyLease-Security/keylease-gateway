@@ -18,6 +18,12 @@ packages and workspace remain at `0.1.0`.
 
 ### Added
 
+- `KEYLEASE_HOME` relocates the CLI session store: absolute paths are used
+  as-is, relative paths resolve against the working directory, and a leading
+  `~`/`~/` expands to the home directory on POSIX only (not on Windows or for
+  `~user`). Unset or empty keeps `<working directory>/.keylease/sessions.json`.
+  Directories are created on the first write; existing stores are not migrated
+  or modified (#248).
 - `Service` now tracks `calls_served` (calls committed through `use_call`,
   including clamped commits that add only the calls still available) and
   `revenue` (provider payouts from `settle` and `revoke`). Both counters use

@@ -3,14 +3,16 @@
 ## CLI session store
 
 The CLI caches acquired lease sessions in `.keylease/sessions.json` relative to
-the current working directory. The JSON file contains lease metadata and
+the current working directory, or under `KEYLEASE_HOME` when that variable is
+set (see [the README](../README.md#session-store-format)). The JSON file contains lease metadata and
 `kls1.*` session tokens. A session token is a **bearer credential**: anyone who
 obtains a valid token can present it until it expires or the underlying lease
 is revoked. Treat the file and every copy of it as a secret.
 
 The file is a local cache, not an encrypted vault or a source of truth for
 on-chain lease state. The CLI writes it with POSIX mode `0600` (owner read/write
-only); its lock file is also created with restrictive permissions. Mode bits
+only); its lock file is also created with restrictive permissions, and the
+`.keylease` directory is created with mode `0700` on the first write. Mode bits
 do not encrypt the contents and may not be enforced by every filesystem or
 operating system. The store is git-ignored, but verify that it is not staged
 before committing:
@@ -39,6 +41,7 @@ running, then remove the data and any abandoned lock:
 
 ```bash
 rm -f .keylease/sessions.json .keylease/sessions.json.lock
+# If KEYLEASE_HOME is set, remove the files in that directory instead.
 ```
 
 Removing the cache does not revoke a lease or invalidate copies of its token.
