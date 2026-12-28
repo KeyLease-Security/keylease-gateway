@@ -1,5 +1,6 @@
 import { chmod, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Keypair } from '@stellar/stellar-sdk';
 import { mintSessionToken } from '../token.js';
@@ -27,7 +28,58 @@ import type { Logger } from '../logger.js';
  *   Old v1 format { "[service]": LeaseSession } is automatically migrated
  *   to v2 format on first load, converting single sessions to arrays.
  */
-export const SESSION_STORE_PATH = '.keylease/sessions.json';
+/** Environment variable that relocates the session store base directory. */
+export const KEYLEASE_HOME_ENV = 'KEYLEASE_HOME';
+
+/** Directory inside the base that holds the session store. */
+export const SESSION_STORE_DIR = '.keylease';
+
+/** Session store file name inside {@link SESSION_STORE_DIR}. */
+export const SESSION_STORE_FILE = 'sessions.json';
+
+/** Default session store path relative to the base directory. */
+export const SESSION_STORE_PATH = `${SESSION_STORE_DIR}/${SESSION_STORE_FILE}`;
+
+export interface SessionStorePathOptions {
+  /** Working directory used when KEYLEASE_HOME is unset or relative (default: `process.cwd()`). */
+  cwd?: string;
+  /** Environment consulted for KEYLEASE_HOME (default: `process.env`). */
+  env?: Record<string, string | undefined>;
+  /** Platform used to decide tilde expansion (default: `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Home directory used to expand a leading `~` on POSIX (default: `os.homedir()`). */
+  homeDir?: string;
+}
+
+/**
+ * Resolves the directory that holds `.keylease/sessions.json`.
+ *
+ * - An unset or empty KEYLEASE_HOME keeps the working directory as the base.
+ * - An absolute KEYLEASE_HOME is used as-is.
+ * - A relative KEYLEASE_HOME is resolved against the working directory.
+ * - On POSIX only, a leading `~` or `~/` expands to the home directory. A
+ *   `~user` form is not expanded; it stays a literal path segment.
+ * - On Windows `~` is never expanded.
+ */
+export function resolveSessionStoreBase(options: SessionStorePathOptions = {}): string {
+  const cwd = options.cwd ?? process.cwd();
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const configured = env[KEYLEASE_HOME_ENV];
+  if (configured === undefined || configured.length === 0) {
+    return resolve(cwd);
+  }
+  if (platform !== 'win32' && (configured === '~' || configured.startsWith('~/'))) {
+    const home = options.homeDir ?? homedir();
+    return configured === '~' ? resolve(home) : resolve(home, configured.slice(2));
+  }
+  return resolve(cwd, configured);
+}
+
+/** Full path of the session store file, `.keylease/sessions.json` under the resolved base. */
+export function resolveSessionStorePath(options: SessionStorePathOptions = {}): string {
+  return join(resolveSessionStoreBase(options), SESSION_STORE_DIR, SESSION_STORE_FILE);
+}
 
 export interface NetworkArgs {
   network?: string | undefined;
@@ -133,7 +185,7 @@ export class SessionStoreError extends Error {
   }
 }
 
-export interface FileSessionStoreOptions {
+export interface FileSessionStoreOptions extends SessionStorePathOptions {
   /** How long to wait for another process's lock before giving up. */
   lockTimeoutMs?: number;
   /** A lock file older than this is considered abandoned and removed once. */
@@ -359,9 +411,12 @@ export function fileSessionStore(
   cwd: string = process.cwd(),
   options: FileSessionStoreOptions = {},
 ): SessionStore {
-  const path = isAbsolute(SESSION_STORE_PATH)
-    ? SESSION_STORE_PATH
-    : join(cwd, SESSION_STORE_PATH);
+  const path = resolveSessionStorePath({
+    cwd,
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
+    ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+  });
   const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS;
   const staleLockMs = options.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
 
@@ -371,7 +426,7 @@ export function fileSessionStore(
     const run = previous
       .catch(() => undefined)
       .then(async () => {
-        await mkdir(dirname(path), { recursive: true });
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
         const release = await acquireLock(path, lockTimeoutMs, staleLockMs);
         try {
           return await task();
