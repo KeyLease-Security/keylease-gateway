@@ -248,7 +248,7 @@ jobs:
         run: docker build --file packages/proxy/Dockerfile --tag keylease-proxy:scheduled-scan .
 
       - name: Scan proxy image with Trivy
-        uses: aquasecurity/trivy-action@0.33.1
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: keylease-proxy:scheduled-scan
           format: sarif
