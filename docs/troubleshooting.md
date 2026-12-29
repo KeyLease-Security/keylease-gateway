@@ -79,7 +79,10 @@ latter rejects the contract itself as the `create_lease` consumer.
 
 ## Session store errors
 
-The CLI remembers acquired leases in the git-ignored `.keylease/sessions.json`.
+The CLI remembers acquired leases in the git-ignored `.keylease/sessions.json`
+(relative to the working directory, or under `KEYLEASE_HOME` when set). Error
+messages show the resolved path, so a custom `KEYLEASE_HOME` replaces the
+`.keylease/sessions.json` prefix shown below.
 
 | Exact message | Cause | Fix |
 | --- | --- | --- |
